@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=foobar-rs
+Comment=foobar2000 风格音乐播放器
+Exec=fb-app
+Icon=io.github.wang1zhen.foobar-rs
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=io.github.wang1zhen.foobar-rs

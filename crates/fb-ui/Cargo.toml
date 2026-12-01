@@ -1,0 +1,29 @@
+[package]
+name = "fb-ui"
+version = "0.0.0"
+edition = "2024"
+license.workspace = true
+publish = false
+
+[dependencies]
+egui = { version = "0.37.0", features = ["default_fonts"] }
+fb-core = { path = "../fb-core", version = "0.1.0" }
+gpui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+gpui_linux = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_macos = { workspace = true, features = ["font-kit"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui_windows = { workspace = true }
+
+[dev-dependencies]
+# `#[gpui::test]` / `TestAppContext` 只在测试目标里启用。
+gpui = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true
