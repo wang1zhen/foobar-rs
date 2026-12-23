@@ -197,4 +197,4 @@ amd64/arm64）；自动更新未做。
 - [docs/performance.md](docs/performance.md)：10k 库的扫描/搜索/帧时间目标与测量方法、本机后端实测（`cargo run --release -p fb-library --example bench -- 10000`）、主线程现状与优化项。
 - [docs/accessibility.md](docs/accessibility.md)：键盘/焦点/读屏/高对比/高 DPI/中文 IME 验收清单与已知缺口。
 - [THIRD_PARTY.md](THIRD_PARTY.md)：第三方依赖、随包字体与特殊许可义务。
-- [LICENSE](LICENSE)：MIT；[deny.toml](deny.toml)：cargo-deny 许可与重复版本策略。
+- [LICENSE](LICENSE)：WTFPL；[deny.toml](deny.toml)：cargo-deny 许可与重复版本策略。

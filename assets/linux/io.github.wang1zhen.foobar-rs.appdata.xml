@@ -4,7 +4,7 @@
   <name>foobar-rs</name>
   <summary>Foobar-rs 跨平台音乐播放器</summary>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>MIT</project_license>
+  <project_license>WTFPL</project_license>
   <description>
     <p>Foobar-rs 是基于 Rust + egui 的跨平台音乐播放器，界面与操作习惯接近 foobar2000。</p>
     <p>功能：</p>

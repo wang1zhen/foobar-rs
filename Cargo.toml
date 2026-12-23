@@ -6,7 +6,7 @@ resolver = "3"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.97"
-license = "MIT"
+license = "WTFPL"
 
 [workspace.dependencies]
 # 固定到上游 v1.30.2 的提交；升级时同时验证三平台构建与开窗。
