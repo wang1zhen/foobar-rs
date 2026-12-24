@@ -3,22 +3,22 @@
 ![CI](https://github.com/wang1zhen/foobar-rs/actions/workflows/ci.yml/badge.svg)
 ![Release](https://github.com/wang1zhen/foobar-rs/actions/workflows/release.yml/badge.svg)
 
-foobar2000 风格的跨平台音乐播放器，Rust + GPUI。M0–M6 与 GPUI 迁移已在代码层面完成，egui 已移除；真实声卡、Windows/macOS 桌面、读屏和真实服务器仍需人工验收，见下文清单。
+foobar2000 风格的跨平台音乐播放器，Rust + GPUI。M0–M6 与 GPUI 迁移已在代码层面完成，egui 已移除；真实声卡、读屏和真实服务器仍需人工验收，见下文清单。计划见 [ROADMAP.md](ROADMAP.md)。
 
 ## 定位
 
 - 独立实现，**不兼容、也不计划兼容原版 foobar2000 插件/组件**；WASM 是唯一的第三方扩展机制。
 - 工作流和视图结构参考 foobar2000，视觉参考 Material Design 3；不使用原版图标、名称或界面素材。
-- 目标平台：Linux、Windows、macOS。本地只在 Linux 上构建和运行过；X11 窗口用 Xvfb 截图验证，Wayland 只验证过启动。
+- 平台：Linux 为主。**Windows 和 macOS 是实验性支持**，只保证编译、自动化测试和打包，没有在真机上验收。本地只在 Linux 上构建和运行过；X11 窗口用 Xvfb 截图验证，Wayland 只验证过启动。
 
 ## 已落地
 
 - `fb-core`：领域模型、可编辑布局树（split/remove/validate）、播放队列 / RepeatMode / PlaybackState / 快照、标题格式化子集。
 - `fb-library`：SQLite v5（WAL）、多目录增量扫描（未变化的文件不重新解析标签）、递归/glob 排除、lofty 标签/时长、文件名回退、搜索、播放列表、自动播放列表（查询语法）、CUE 分轨（自动识别 UTF-8/Shift-JIS/GBK/Big5 编码）、真实封面缓存、评分、标签写回（同目录 `.bak` + 恢复）、M3U 导入导出、ReplayGain 标签；重扫/删除目录保留仍存在的播放列表条目。
 - `fb-audio`：专用线程 `AudioHandle`（命令/事件 + `PlaybackToken`）。每首曲目在自己的读取线程解码，下一首提前打开，**逐样本无缝衔接**；自带重采样；可选输出设备，拔掉后回退或等待恢复；5 段均衡器实时生效；每曲 ReplayGain；FLAC/MP3/WAV/OGG/M4A/AAC 内建解码，Opus/WavPack/APE/Musepack/AIFF 通过系统 `ffmpeg`；正在下载的文件、HTTP(S) 流、PLS/M3U 解析、电台断线退避重连。
-- `fb-ui`：裸 GPUI 界面，数据驱动的 `UiModel` / `UiAction`；4 个布局预设 + 面板尺寸拖动、深/浅/高对比配色、多目录媒体库、点列标题排序、按文件夹浏览、多选（Ctrl/Shift 点击、Ctrl+A）后批量加入播放列表或编辑标签、列配置、快捷键、真实封面、评分、标签编辑、自动列表、M3U、网络电台、Navidrome、ReplayGain/均衡器、插件声明式面板、虚拟化列表、随包 Noto Sans / Noto Sans CJK SC。**不提供任意纵向/横向分裂编辑**。
+- `fb-ui`：裸 GPUI 界面，数据驱动的 `UiModel` / `UiAction`；4 个布局预设 + 面板尺寸拖动、深/浅/高对比配色、多目录媒体库、点列标题排序、按文件夹浏览、多选（Ctrl/Shift 点击、Ctrl+A）后批量加入播放列表或编辑标签、列配置、快捷键、真实封面、评分、标签编辑、自动列表、M3U、网络电台、Navidrome、ReplayGain/均衡器、正在播放页（频谱、可点击跳转的同步歌词）、插件声明式面板、虚拟化列表、随包 Noto Sans / Noto Sans CJK SC。**不提供任意纵向/横向分裂编辑**。
 - `fb-app`：窗口壳与宿主。扫描、媒体库读写、封面解码、音频、远程、插件、转换都在后台线程；监视音乐目录并自动更新媒体库；系统媒体键（souvlaki）、托盘（Linux 用 ksni，Windows/macOS 用 tray-icon）、可选全局热键、可选系统钥匙串；随机/循环等偏好写入 `settings.json`（原子保存并保留 `.bak`，不含凭据）。
-- `fb-remote`：Navidrome/OpenSubsonic 客户端（API Key/legacy 认证、扩展探测、浏览与搜索、封面、now-playing/submission scrobble、后台 worker）；边下边播，下载与浏览并发，可取消；拒绝 XML/JSON 错误文档。**断点续传未实现**。
+- `fb-remote`：Navidrome/OpenSubsonic 客户端（API Key/legacy 认证、扩展探测、浏览与搜索、封面、now-playing/submission scrobble、后台 worker）；边下边播，下载与浏览并发，可取消、断点续传；歌词；拒绝 XML/JSON 错误文档。另有 ListenBrainz / Last.fm 上报（离线排队，之后补发）。
 - `fb-ext-api` / `fb-ext-host`：WASM 插件 manifest（命令/面板/导入器/远程源/权限/API 版本/可选 SHA-256 integrity）；wasmtime 50 宿主、`host.read_file`（仅导入期间、仅所选文件所在目录、10 MiB）、`host.http_get`（域名 allowlist、1 MiB、禁重定向）；fuel、内存、30 秒墙钟等限制；`examples/plugins/hello` 与 `template-rust`；SDK 见 `docs/plugin-sdk.md`。**自定义 UI、签名/信任链、DSP 未实现**。
 
 ## 开发
@@ -90,19 +90,19 @@ legacy 认证用 `NAVIDROME_USER` + `NAVIDROME_PASS` 替代 `NAVIDROME_API_KEY`�
 
 ## 发布 / 安装包
 
-版本取自 workspace `0.1.0`，打包脚本可用 `VERSION` 覆盖。产物写入 `dist/`（已在 `.gitignore`）。签名、
+版本取自 workspace `0.2.0`，打包脚本可用 `VERSION` 覆盖。产物写入 `dist/`（已在 `.gitignore`）。签名、
 公证、secrets 与未签名包的首次启动说明见 [docs/release-signing.md](docs/release-signing.md)。
 
 Linux（tar.gz + deb + 可选 AppImage）：
 
 ```sh
-VERSION=0.1.0 packaging/linux/package.sh    # dist/*.tar.gz、dist/foobar-rs_0.1.0_amd64.deb、dist/SHA256SUMS
-VERSION=0.1.0 packaging/linux/appimage.sh   # 可选；无 appimagetool 时打印跳过
+VERSION=0.2.0 packaging/linux/package.sh    # dist/*.tar.gz、dist/foobar-rs_0.2.0_amd64.deb、dist/SHA256SUMS
+VERSION=0.2.0 packaging/linux/appimage.sh   # 可选；无 appimagetool 时打印跳过
 cd dist && sha256sum -c SHA256SUMS
 
-sudo apt install ./foobar-rs_0.1.0_amd64.deb        # deb 安装（写 /usr/bin、.desktop、图标、文档）
-chmod +x foobar-rs-0.1.0-linux-x86_64.AppImage && ./foobar-rs-0.1.0-linux-x86_64.AppImage
-tar xzf foobar-rs-0.1.0-linux-x86_64.tar.gz && prefix=$HOME/.local ./foobar-rs-0.1.0-linux-x86_64/install.sh
+sudo apt install ./foobar-rs_0.2.0_amd64.deb        # deb 安装（写 /usr/bin、.desktop、图标、文档）
+chmod +x foobar-rs-0.2.0-linux-x86_64.AppImage && ./foobar-rs-0.2.0-linux-x86_64.AppImage
+tar xzf foobar-rs-0.2.0-linux-x86_64.tar.gz && prefix=$HOME/.local ./foobar-rs-0.2.0-linux-x86_64/install.sh
 ```
 
 deb 用 `ar`/`tar` 手工组装，不依赖 `dpkg-deb`；`Depends` 是人工清单，已在 Debian sid 容器中验证。tar.gz 里的
@@ -113,16 +113,16 @@ deb 用 `ar`/`tar` 手工组装，不依赖 `dpkg-deb`；`Depends` 是人工清�
 macOS（zip + dmg，可选签名/公证）：
 
 ```sh
-VERSION=0.1.0 packaging/macos/package.sh
-# dist/foobar-rs-0.1.0-macos-<arch>.zip 和 .dmg；设置 APPLE_SIGNING_IDENTITY / APPLE_* 后自动签名、公证
+VERSION=0.2.0 packaging/macos/package.sh
+# dist/foobar-rs-0.2.0-macos-<arch>.zip 和 .dmg；设置 APPLE_SIGNING_IDENTITY / APPLE_* 后自动签名、公证
 ```
 
 Windows（zip + 可选 MSI，可选签名）：
 
 ```powershell
-$env:VERSION='0.1.0'; packaging/windows/package.ps1
+$env:VERSION='0.2.0'; packaging/windows/package.ps1
 # 安装 WiX v4（dotnet tool install --global wix --version 4.0.5）后额外产出
-# dist\foobar-rs-0.1.0-windows-x86_64.msi（per-machine）
+# dist\foobar-rs-0.2.0-windows-x86_64.msi（per-machine）
 # WiX v6+ 需交互接受 OSMF EULA，脚本会跳过 MSI 并提示；v4 构建失败会报错
 # 设置 WINDOWS_CERT_PFX/WINDOWS_CERT_PASSWORD 且有 signtool 时签名 exe/msi
 ```
@@ -133,14 +133,9 @@ $env:VERSION='0.1.0'; packaging/windows/package.ps1
 的 WiX 固定 `--version 4.0.5`（v6+ 的 OSMF EULA 会让 `wix build` 报 WIX7015）：装不上 WiX 只少 MSI，
 装上 v4 后 MSI 构建失败则 job 失败。
 
-标签构建会额外创建 **draft** GitHub Release，打包产物自动作为 release asset 上传；`workflow_dispatch`
-选 `v*` tag ref 时与 tag push 一样创建 draft，dispatch 到普通分支才只汇总 artifact、不创建 release。
-draft 需要人工检查产物（当前无签名 secrets，包未签名/未公证），必要时
-本地签名后再在 GitHub 上 publish（该 job 用 `-R "$GITHUB_REPOSITORY"` 指定仓库，不依赖 checkout）。
-`workflow_dispatch` 下三平台打包、tag 触发的 draft Release 创建都已在远端实跑通过；
-最近一次 tag `v0.1.1` 生成了 draft release，含三平台全部产物与 `SHA256SUMS`（未签名/未公证）；`SHA256SUMS`
-在 artifact 汇总后重算，覆盖三平台全部产物而非只覆盖 Linux 包。`v0.1.0` 是开发早期的历史 tag（指向
-`5dec495`，无对应 release），不要当作已发布版本；当前发布候选是 `v0.1.1` 的 draft。
+标签构建会额外创建 **draft** GitHub Release：上传全部产物，重算覆盖三平台的 `SHA256SUMS`，说明取自
+[RELEASE_NOTES.md](RELEASE_NOTES.md)。draft 需要人工检查后再 publish。手动触发时，选 `v*` 标签同样创建 draft，
+选普通分支只汇总 artifact。`v0.1.0` 和 `v0.1.1` 是界面重写之前的旧代码，已作废，不要发布。
 
 deb 已在 Debian sid 容器中安装、启动并卸载；本机构建的包绑定本机 glibc 版本，面向其他发行版请用 CI 产物。
 未验证：AppImage、MSI 已在 CI 实际构建，但未在
@@ -154,12 +149,14 @@ amd64/arm64）；自动更新未做。
 - **排序**：文字列按字符编码排序，中文不按拼音。
 - **音量设置每次动作写盘**：UI 当前主要在松手时发动作；若后续改为连续事件，需要加防抖。
 - **无音频设备时**已避免进入“正在播放”，但真实设备断开、蓝牙切换、切歌/seek/暂停恢复尚未端到端验证。
-- **Navidrome**：不支持断点续传；`moov` 在末尾的 MP4/M4A 仍要等整首下载完。早前在本地 Navidrome 0.64.2 上验证过 legacy 认证、浏览、搜索、下载和 scrobble；边下边播、封面、取消只用模拟服务器验证过。API Key、TLS、多页/大文件仍未在真实服务器上验证。
-- **远程缓存**：按服务器和曲目 ID 哈希隔离，2 GiB 为下载完成后的尽力淘汰，不是硬上限；启动时清理一小时以上的残留 `.part`。
+- **Navidrome**：断点续传需要服务器支持 Range 并返回 ETag 或 Last-Modified，否则从头下载；`moov` 在末尾的 MP4/M4A 仍要等整首下载完。早前在本地 Navidrome 0.64.2 上验证过 legacy 认证、浏览、搜索、下载和 scrobble；边下边播、续传、歌词、封面、取消只用模拟服务器验证过。API Key、TLS、多页/大文件仍未在真实服务器上验证。
+- **远程缓存**：按服务器和曲目 ID 哈希隔离，默认上限 2 GiB，可在设置里改；下载完成后才淘汰最久没播放的，所以会短暂超出。没下完的文件保留 7 天供续传。缓存的曲目仍需先连上服务器才能浏览和播放。
 - **HTTP 明文**：连接 HTTP 服务器会提示风险，但不会阻止连接。
 - **远程凭据**：默认只在本会话使用；打开“记住凭据”后存入系统钥匙串并在启动时自动连接，断开连接即删除。Linux 需要 Secret Service（KWallet/GNOME Keyring），条目标签由 GPUI 固定为 `zed-github-account`，并非 Zed 创建。
 - **WASM**：自定义 UI、签名/信任链、插件市场未实现；远程源只按域名 allowlist，不防 DNS rebinding/私网 IP。墙钟时限在宿主调用时检查，纯计算由 fuel 限制。
-- **DSP/可视化**：仅有可行性文档，未接入实时音频；当前 EQ 是内建 5 段，不是 WASM DSP。
+- **DSP**：不计划支持 WASM DSP；均衡器是内建 5 段。
+- **歌词**：CUE 分轨和电台不显示；不联网搜索歌词。
+- **播放记录**：只上报有艺术家标签、30 秒以上的本地曲目；Navidrome 曲目由服务器上报。Last.fm 需要自己申请 API 账号。只用模拟服务器验证过，没有用真实账号测过。
 - **ffmpeg**：转换器和 Opus/WavPack/APE/Musepack/AIFF 播放都调用系统 ffmpeg（可用 `FOOBAR_RS_FFMPEG` 指定），需本机安装。
 - **CUE**：支持独立的 `.cue` 文件，不读 FLAC 内嵌的 CUESHEET；分轨曲目不能编辑标签。
 - **无缝播放**：随机 + 全部循环时，一轮结束到下一轮开头不预读；未缓存的远程曲目也不能预读。
@@ -171,7 +168,7 @@ amd64/arm64）；自动更新未做。
 - **多目录媒体库**：支持每目录递归/globs 排除；重叠或嵌套根目录有测试覆盖。目录选择器的真实 KDE 门户交互未验证。
 - Windows/macOS 实机、Orca/NVDA/VoiceOver、高 DPI 未验证；中文 IME 只在 X11 Fcitx/Rime 上试过一次。CI 只覆盖三平台编译与 headless 测试，不运行真实窗口。
 - 随包字体约 17 MB（其中 Noto Sans CJK SC 16.4 MB）编入二进制；Windows/macOS 上的中文目前由系统字体显示，见 [assets/fonts/README.md](assets/fonts/README.md)；发布包体积敏感时需要子集化或运行时加载。
-- **M6 发布缺口**：三平台 Release workflow 已用 `workflow_dispatch` 实跑并通过（tar.gz/deb/AppImage、zip/MSI、zip/dmg 均产出），tag 触发的 draft Release 已实跑（`v0.1.1` draft 含全部产物）；Windows/macOS 未实机；deb 只在 Debian sid 容器中实装过。`cargo deny check` 本机与 CI 均通过。10k 真实素材压测与 NVDA/VoiceOver/Orca、中文 IME、高 DPI 仍未实测。
+- **发布**：安装包未签名、未公证；deb 只在 Debian sid 容器中实装过，AppImage、MSI、dmg 没有在真机上安装过。
 
 ## 手动验收清单
 
@@ -192,7 +189,10 @@ amd64/arm64）；自动更新未做。
    脚本从仓库根定位源文件并复制到 `$FOOBAR_RS_DATA_DIR/plugins/hello`；不改环境变量时安装到 `~/.local/share/foobar-rs/plugins`。
    插件 SDK（manifest/命令/面板 ABI、API 版本与资源限制）见 [docs/plugin-sdk.md](docs/plugin-sdk.md)；Rust SDK 模板在 [examples/plugins/template-rust](examples/plugins/template-rust)，DSP/可视化评估见 [docs/dsp-wasm.md](docs/dsp-wasm.md)。
    在“来源 → 插件”点“重新加载插件”，运行 Hello/World 命令，结果会显示在“插件”标题行；可切换启用/禁用，禁用后命令不执行。带 `importers` 的插件会出现“导入…”按钮，选择文件后插件返回 JSON 路径，匹配媒体库曲目并生成播放列表；带 `sources` 的插件可“浏览”远程源并播放返回的 HTTP 曲目。SDK/ABI 见 `docs/plugin-sdk.md`，Rust 模板在 `examples/plugins/template-rust`。
-8. **异常路径**：无音频设备、播放中拔掉设备/切换蓝牙、断网、错误密码、坏插件、删除媒体文件后重扫、电台断线重连。
+8. **正在播放**：点播放栏封面进入，确认频谱随音乐变化、歌词跟随并可点击跳转。
+9. **播放记录**：在设置里连接 ListenBrainz（填用户令牌）和 Last.fm（填 API key 与 secret，浏览器授权后点“完成授权”），听完一首本地曲目后在网站上确认；断网听一首，联网后应补发；重启后仍保持连接。
+10. **远程缓存**：打开一张专辑点“全部缓存”，中途取消再继续；改上限、清空缓存。
+11. **异常路径**：无音频设备、播放中拔掉设备/切换蓝牙、断网、错误密码、坏插件、删除媒体文件后重扫、电台断线重连。
 
 ## 发布 / 质量
 

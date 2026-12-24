@@ -169,6 +169,18 @@ pub fn output_devices() -> Result<Vec<OutputDevice>, AudioError> {
         .collect())
 }
 
+/// Reads what is being played, for a spectrum display.
+#[derive(Clone)]
+pub struct ScopeReader(SharedDeck);
+
+impl ScopeReader {
+    /// The most recent [`crate::SCOPE_SAMPLES`] samples sent to the device,
+    /// mixed to mono, and their sample rate.
+    pub fn read(&self) -> (Vec<f32>, u32) {
+        lock(&self.0).scope()
+    }
+}
+
 /// Control surface for the audio thread. Dropping it stops the thread.
 pub struct AudioHandle {
     tx: Sender<AudioCommand>,
@@ -233,10 +245,8 @@ impl AudioHandle {
         lock(&self.deck).position(token)
     }
 
-    /// The most recent [`crate::SCOPE_SAMPLES`] samples sent to the device,
-    /// mixed to mono, and their sample rate.
-    pub fn scope(&self) -> (Vec<f32>, u32) {
-        lock(&self.deck).scope()
+    pub fn scope_reader(&self) -> ScopeReader {
+        ScopeReader(Arc::clone(&self.deck))
     }
 
     pub fn is_finished(&self) -> bool {

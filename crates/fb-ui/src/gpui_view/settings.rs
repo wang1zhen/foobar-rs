@@ -18,6 +18,7 @@ use crate::prefs::{LayoutPreset, UiPreferences};
 use super::GpuiView;
 use super::settings_audio::AudioSettingsState;
 use super::settings_columns::ColumnSettingsState;
+use super::settings_services::ServiceSettingsState;
 use super::settings_shortcuts::ShortcutSettingsState;
 use super::text_input::{Cancelled, Submitted, TextInput};
 use super::theme::{
@@ -75,6 +76,7 @@ pub(crate) struct SettingsState {
     pub(crate) audio: AudioSettingsState,
     pub(crate) columns: ColumnSettingsState,
     pub(crate) shortcuts: ShortcutSettingsState,
+    pub(crate) services: ServiceSettingsState,
     pub(crate) scroll: ScrollHandle,
     pub(crate) bounds: FocusBounds,
     return_focus: Option<FocusHandle>,
@@ -112,6 +114,7 @@ impl SettingsState {
             audio: AudioSettingsState::new(cx),
             columns: ColumnSettingsState::new(palette, cx),
             shortcuts: ShortcutSettingsState::new(palette, cx),
+            services: ServiceSettingsState::new(palette, cx),
             scroll: ScrollHandle::new(),
             bounds: Rc::new(RefCell::new(Vec::new())),
             return_focus: None,
@@ -230,6 +233,7 @@ impl SettingsState {
         }
         self.columns.set_palette(palette, cx);
         self.shortcuts.set_palette(palette, cx);
+        self.services.set_palette(palette, cx);
     }
 
     /// 设置里的单行输入是否正在 IME 组合；组合期间 Tab/Esc 都让给输入法。
@@ -241,6 +245,7 @@ impl SettingsState {
                 || (excludes.focus_handle().is_focused(window) && excludes.is_composing())
         }) || self.columns.field_composing(window, cx)
             || self.shortcuts.field_composing(window, cx)
+            || self.services.field_composing(window, cx)
     }
 
     fn focus_order(&self, prefs: &UiPreferences, cx: &Context<GpuiView>) -> Vec<FocusHandle> {
@@ -279,6 +284,7 @@ impl GpuiView {
         self.settings.audio.reset(&self.prefs);
         self.settings.columns.set_palette(palette, cx);
         self.settings.shortcuts.set_palette(palette, cx);
+        self.settings.services.set_palette(palette, cx);
         self.settings.columns.reset(&self.prefs, cx);
         self.settings.shortcuts.reset(&self.prefs, cx);
         self.settings.return_focus = window.focused(cx);
@@ -311,6 +317,11 @@ impl GpuiView {
         backward: bool,
     ) {
         let mut order = self.settings.focus_order(&self.prefs, cx);
+        order.extend(self.settings.services.focus_order(
+            &self.model.scrobble.listenbrainz,
+            &self.model.scrobble.lastfm,
+            cx,
+        ));
         if self.prefs_save_failed {
             order.push(self.focus.prefs_retry.clone());
         }
@@ -686,12 +697,21 @@ impl GpuiView {
                 },
             ))
             .child(self.render_shortcuts_settings(p, cx));
+        let services = div()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_S))
+            .child(divider(p))
+            .child(self.render_cache_settings(p, cx))
+            .child(divider(p))
+            .child(self.render_scrobble_settings(p, cx));
         let sections = vec![
             library.into_any_element(),
             audio.into_any_element(),
             layout.into_any_element(),
             columns.into_any_element(),
             shortcuts.into_any_element(),
+            services.into_any_element(),
         ];
 
         div()

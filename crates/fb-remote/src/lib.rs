@@ -10,7 +10,8 @@
 //! caller `session` and failures carry the attempted operation; downloads and
 //! scrobbles also echo a caller `request` generation so stale replies for the
 //! same track can be ignored. Downloads have a 30-second idle timeout and no
-//! overall time limit; interrupted downloads start over. Credentials never
+//! overall time limit; interrupted downloads are continued when the server
+//! supports it. [`ScrobbleHandle`] reports plays to ListenBrainz and Last.fm. Credentials never
 //! appear in `Display` output; URLs are redacted before logging.
 
 mod auth;
@@ -18,6 +19,7 @@ mod client;
 mod download;
 mod error;
 mod model;
+mod scrobble;
 mod worker;
 
 pub use auth::{Auth, NavidromeConfig};
@@ -27,5 +29,8 @@ pub use error::{code_description, Error, Result, SubsonicError};
 pub use model::{
     Album, AlbumDetail, AlbumList2, AlbumWithSongs, Artist, Extensions, OpenSubsonicExtension,
     SearchQuery, SearchResult3, ServerInfo, Song,
+};
+pub use scrobble::{
+    LastFmApp, Listen, ScrobbleCommand, ScrobbleEndpoints, ScrobbleEvent, ScrobbleHandle, Service,
 };
 pub use worker::{RemoteCommand, RemoteEvent, RemoteHandle, RemoteOperation};

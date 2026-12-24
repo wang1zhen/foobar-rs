@@ -1,12 +1,12 @@
 # 构建 Windows 发布目录、zip，可选 MSI 与代码签名。
-# 用法: $env:VERSION='0.1.0'; packaging/windows/package.ps1
+# 用法: $env:VERSION='0.2.0'; packaging/windows/package.ps1
 # 签名：$env:WINDOWS_CERT_PFX 为 .pfx 路径或 base64 内容，$env:WINDOWS_CERT_PASSWORD 为密码。
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $root = Resolve-Path (Join-Path $PSScriptRoot '..\..')
 Set-Location $root
-$Version = if ($env:VERSION) { $env:VERSION } else { '0.1.0' }
+$Version = if ($env:VERSION) { $env:VERSION } else { '0.2.0' }
 $Name = "foobar-rs-$Version-windows-x86_64"
 $Stage = Join-Path $root "dist\$Name"
 

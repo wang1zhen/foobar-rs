@@ -12,13 +12,13 @@ pub mod shortcuts;
 pub mod tokens;
 
 pub use columns::{ColumnField, PlacedColumn};
-pub use gpui_view::{GpuiView, PreferencesChanged, ViewAction};
+pub use gpui_view::{GpuiView, PreferencesChanged, ScopeReader, ViewAction};
 pub use model::{
     AlbumItem, AutoPlaylistItem, CoverImage, LibraryFolder, OutputDeviceItem, PlaybackStatus,
     PlaybackView, PlaylistItem, PluginCommandItem, PluginImporterItem, PluginItem, PluginPanelItem,
     PluginSourceItem, PluginSourceResultItem, PluginSourceTrackItem, RadioStationItem,
-    RemoteAlbumItem, RemoteTrackItem, RemoteView, RepeatView, SourceItem, SourceKind, TagEditItem,
-    TrackItem, UiAction, UiModel, UpNextItem,
+    RemoteAlbumItem, RemoteCacheView, RemoteTrackItem, RemoteView, RepeatView, ScrobbleState,
+    ScrobbleView, SourceItem, SourceKind, TagEditItem, TrackItem, UiAction, UiModel, UpNextItem,
 };
 pub use prefs::{ColumnPref, ColumnsPrefs, LayoutPreset, ShortcutPrefs, UiPreferences};
 pub use shortcuts::{Command, KeyCombo};

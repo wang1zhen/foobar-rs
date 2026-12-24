@@ -6,8 +6,11 @@
 
 use crate::demo;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
 use std::sync::Arc;
+
+use fb_core::LyricLine;
 
 /// 框架无关的封面位图：RGBA8、未预乘、行优先。
 ///
@@ -267,6 +270,38 @@ pub struct RemoteView {
     pub query: String,
     /// 还有下一页专辑。
     pub has_more: bool,
+    /// 当前曲目列表里已有完整缓存的曲目 id。
+    pub cached: HashSet<String>,
+    /// 还在排队下载的曲目数。
+    pub caching: usize,
+}
+
+/// 远程曲目的本地缓存。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RemoteCacheView {
+    pub used_bytes: u64,
+    pub files: usize,
+    pub limit_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ScrobbleState {
+    #[default]
+    Off,
+    /// 等用户在浏览器里允许访问（仅 Last.fm）。
+    AwaitingApproval,
+    /// `user` 为空表示凭据还没能向服务器确认。
+    Connected { user: String },
+}
+
+/// 播放记录上报的状态。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScrobbleView {
+    pub listenbrainz: ScrobbleState,
+    pub lastfm: ScrobbleState,
+    /// 还没有发送成功的记录数。
+    pub pending: usize,
+    pub message: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -391,6 +426,10 @@ pub struct UiModel {
     pub output_devices: Vec<OutputDeviceItem>,
     /// 选定的输出设备，可能当前未连接；`None` 跟随系统默认。
     pub output_device: Option<OutputDeviceItem>,
+    /// 当前曲目的歌词；没有时为空。
+    pub lyrics: Vec<LyricLine>,
+    pub remote_cache: RemoteCacheView,
+    pub scrobble: ScrobbleView,
     /// 宿主给的状态说明，例如“上次扫描 12 分钟前”。
     pub status: Option<String>,
 }
@@ -508,6 +547,9 @@ impl UiModel {
             plugins: Vec::new(),
             plugin_source_results: Vec::new(),
             covers: HashMap::new(),
+            lyrics: Vec::new(),
+            remote_cache: RemoteCacheView::default(),
+            scrobble: ScrobbleView::default(),
             library_roots: Vec::new(),
             library_folders: vec![LibraryFolder {
                 path: "~/Music".to_owned(),
@@ -566,6 +608,23 @@ pub enum UiAction {
     SetVolume(f32),
     /// 关 → 全部循环 → 单曲循环 → 关。
     CycleRepeat,
+    /// 远程缓存的容量上限（字节）。
+    SetRemoteCacheLimit(u64),
+    ClearRemoteCache,
+    /// 把当前列出的远程曲目全部下载到缓存；正在下载时取消。
+    CacheRemoteTracks,
+    ConnectListenBrainz {
+        token: String,
+    },
+    DisconnectListenBrainz,
+    /// Last.fm 授权第一步：宿主打开浏览器。
+    AuthorizeLastFm {
+        key: String,
+        secret: String,
+    },
+    /// 用户已在浏览器里允许访问。
+    FinishLastFm,
+    DisconnectLastFm,
     ToggleShuffle,
     /// 重新列出输出设备。
     RefreshOutputDevices,

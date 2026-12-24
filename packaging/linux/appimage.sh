@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# 可选构建 AppImage。用法: VERSION=0.1.0 packaging/linux/appimage.sh
+# 可选构建 AppImage。用法: VERSION=0.2.0 packaging/linux/appimage.sh
 # 找不到 appimagetool 时直接跳过（退出 0），由 CI 预先下载工具后重跑。
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-version="${VERSION:-0.1.0}"
+version="${VERSION:-0.2.0}"
 case "$(uname -m)" in
     x86_64) arch=x86_64 ;;
     aarch64) arch=aarch64 ;;

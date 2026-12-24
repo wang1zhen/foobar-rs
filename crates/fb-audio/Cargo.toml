@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-fb-core = { path = "../fb-core", version = "0.1.0" }
+fb-core = { path = "../fb-core", version = "0.2.0" }
 reqwest = { version = "0.13", default-features = false, features = [
     "rustls",
     "blocking",

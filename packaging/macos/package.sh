@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# 构建 FoobarRS.app 并压缩为 zip。用法: VERSION=0.1.0 packaging/macos/package.sh
+# 构建 FoobarRS.app 并压缩为 zip。用法: VERSION=0.2.0 packaging/macos/package.sh
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-version="${VERSION:-0.1.0}"
+version="${VERSION:-0.2.0}"
 app="$root/dist/FoobarRS.app"
 contents="$app/Contents"
 

@@ -46,7 +46,7 @@
 | crate（传递来源） | 版本 | 许可 | 分发影响 |
 | --- | --- | --- | --- |
 | symphonia（rodio 解码 OGG/Vorbis/MP4） | 0.5.5 | **MPL-2.0** | 文件级弱 copyleft。项目使用未修改的 crates.io 版本；发布二进制时需能让接收者获得对应源码（给出 crates.io/上游仓库地址即可），若修改了 MPL 文件则需公开修改部分 |
-| wasmtime / cranelift | 50.0.5 | Apache-2.0 WITH LLVM-exception | 保留版权与许可声明；**需发布前核对**上游是否带 NOTICE 并随包附带 |
+| wasmtime / cranelift | 50.0.5 | Apache-2.0 WITH LLVM-exception | 保留版权与许可声明；上游发布包没有 NOTICE |
 | dwrote（Windows）/ option-ext | 0.11.5 / 0.2.0 | MPL-2.0 | 未修改使用；同 symphonia，提供源码获取方式 |
 | icu_*（idna/url） | 2.1.x | Unicode-3.0 | 保留 Unicode 许可声明 |
 | self_cell | 1.3.0 | Apache-2.0 OR GPL-2.0-only | 本项目按 Apache-2.0 使用，不触发 GPL |
@@ -79,6 +79,6 @@
 
 ## 发布前核对清单
 
-- [ ] wasmtime 的 NOTICE（如有）随安装包附带；Symphonia 的 MPL-2.0 源码获取方式写进发布说明。
+- [x] wasmtime 50.0.5 的发布包只有 LICENSE，没有 NOTICE，无需附带；MPL-2.0 组件的源码地址写在 RELEASE_NOTES.md。
 - [ ] 重新跑 `cargo metadata` / `cargo deny check licenses`，确认与 `Cargo.lock` 一致。
 - [x] 各平台安装包包含 `LICENSE`、本文件和 `assets/fonts/OFL-*.txt`（由打包脚本复制）。

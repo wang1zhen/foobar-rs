@@ -3,7 +3,7 @@
 use std::fmt;
 use std::path::Path;
 
-use fb_core::Transfer;
+use fb_core::{LyricLine, Transfer};
 use reqwest::{Client, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -13,7 +13,7 @@ use crate::auth::{auth_pairs, redacted_url, NavidromeConfig, API_VERSION, CLIENT
 use crate::error::{Error, Result, SubsonicError};
 use crate::model::{
     Album, AlbumDetail, AlbumList2Response, AlbumWithSongs, EmptyResponse, Extensions,
-    Search3Response, SearchQuery, SearchResult3, ServerInfo,
+    LyricsResponse, Search3Response, SearchQuery, SearchResult3, ServerInfo,
 };
 
 /// Larger cover responses are rejected.
@@ -251,6 +251,14 @@ impl NavidromeClient {
             return Err(Error::Malformed("cover image is too large".into()));
         }
         Ok(body)
+    }
+
+    /// Lyrics from the OpenSubsonic `songLyrics` extension, timed if available.
+    pub async fn lyrics(&self, id: &str) -> Result<Vec<LyricLine>> {
+        let response: LyricsResponse = self
+            .call("getLyricsBySongId", &[("id", id.to_string())])
+            .await?;
+        Ok(response.into_lines())
     }
 
     /// `submission = false` records now-playing; `true` records a play.

@@ -1064,3 +1064,50 @@ async fn cover_art_is_fetched_and_error_documents_are_ignored() {
     assert!(handle.try_recv().is_none());
     handle.shutdown();
 }
+
+#[tokio::test]
+async fn timed_lyrics_are_preferred_and_errors_mean_none() {
+    let server = MockServer::start().await;
+    let mut handle = connected_worker(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/rest/getLyricsBySongId"))
+        .and(query_param("id", "s1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "subsonic-response": {
+                "status": "ok",
+                "version": "1.16.1",
+                "lyricsList": {"structuredLyrics": [
+                    {"lang": "xxx", "synced": false, "line": [{"value": "plain"}]},
+                    {"lang": "eng", "synced": true, "offset": 100, "line": [
+                        {"start": 1100, "value": "first"},
+                        {"start": 2100, "value": "second"}
+                    ]}
+                ]}
+            }
+        })))
+        .mount(&server)
+        .await;
+    for (id, expected) in [
+        ("s1", vec![(1000, "first"), (2000, "second")]),
+        ("s2", vec![]),
+    ] {
+        handle.send(RemoteCommand::Lyrics {
+            session: 1,
+            id: id.into(),
+        });
+        match next_event(&handle).await {
+            RemoteEvent::Lyrics {
+                id: echoed, lines, ..
+            } => {
+                assert_eq!(echoed, id);
+                let lines: Vec<_> = lines
+                    .iter()
+                    .map(|line| (line.time.unwrap().as_millis(), line.text.as_str()))
+                    .collect();
+                assert_eq!(lines, expected);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    handle.shutdown();
+}

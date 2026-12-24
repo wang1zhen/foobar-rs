@@ -36,6 +36,11 @@ pub struct Settings {
     /// 凭据已存入系统钥匙串的服务器；启动时自动连接。
     #[serde(default)]
     pub remote_server: Option<String>,
+    /// 凭据已存入系统钥匙串的播放记录服务。
+    #[serde(default)]
+    pub scrobble_services: Vec<fb_remote::Service>,
+    /// 远程缓存容量上限（字节）。
+    pub remote_cache_limit: u64,
     /// 选定的输出设备；`None` 跟随系统默认。
     #[serde(default)]
     pub output_device: Option<OutputDeviceItem>,
@@ -55,6 +60,8 @@ impl Default for Settings {
             repeat: RepeatMode::Off,
             shuffle: false,
             remote_server: None,
+            scrobble_services: Vec::new(),
+            remote_cache_limit: 2 << 30,
             output_device: None,
             ui: UiPreferences::default(),
         }

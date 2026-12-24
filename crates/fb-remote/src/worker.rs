@@ -10,10 +10,10 @@
 //! as separate tasks so they never delay browsing;
 //! [`RemoteCommand::CancelDownloads`], a new connection, `Disconnect` and
 //! `Shutdown` abort them. Aborted downloads send no event, but their
-//! [`Transfer`] reports failure and the temporary file is removed. Every event
+//! [`Transfer`] reports failure. Every event
 //! echoes the `session` of the command that caused it; downloads and scrobbles
 //! also echo a caller `request` generation, so replies for the same track can be
-//! told apart. A download aborts after 30 seconds without data but has no
+//! told apart. A download reconnects after 30 seconds without data and has no
 //! overall time limit.
 
 use std::fmt;
@@ -22,7 +22,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use fb_core::Transfer;
+use fb_core::{LyricLine, Transfer};
 use tokio::sync::mpsc::{self as tokio_mpsc, UnboundedReceiver, UnboundedSender};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -70,6 +70,11 @@ pub enum RemoteCommand {
     CancelDownloads,
     /// Failures are silent: a missing cover is not worth interrupting anyone.
     CoverArt {
+        session: u64,
+        id: String,
+    },
+    /// Runs next to other requests; failures are reported as no lyrics.
+    Lyrics {
         session: u64,
         id: String,
     },
@@ -136,6 +141,12 @@ pub enum RemoteEvent {
         session: u64,
         id: String,
         data: Vec<u8>,
+    },
+    /// Empty when the server has none.
+    Lyrics {
+        session: u64,
+        id: String,
+        lines: Vec<LyricLine>,
     },
     Scrobbled {
         session: u64,
@@ -345,6 +356,18 @@ async fn worker_loop(mut commands: UnboundedReceiver<RemoteCommand>, events: Sen
                         }
                     });
                 }
+                continue;
+            }
+            RemoteCommand::Lyrics { session, id } => {
+                let client = client.clone();
+                let events = events.clone();
+                covers.spawn(async move {
+                    let lines = match client {
+                        Some(client) => client.lyrics(&id).await.unwrap_or_default(),
+                        None => Vec::new(),
+                    };
+                    let _ = events.send(RemoteEvent::Lyrics { session, id, lines });
+                });
                 continue;
             }
             RemoteCommand::Scrobble {

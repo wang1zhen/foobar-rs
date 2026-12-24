@@ -247,6 +247,11 @@ impl Shell {
         self.app.poll_output_devices();
         self.app.sync_next_track();
         self.app.update_position();
+        self.app.sync_lyrics();
+        self.app.poll_scrobbling();
+        if let Some(url) = self.app.scrobbling.open_url.take() {
+            cx.open_url(&url);
+        }
         self.push_model(cx);
         self.sync_tray();
         self.app.sync_media_controls();
@@ -267,15 +272,17 @@ impl Shell {
                     })
                     .detach();
                 }
-                CredentialRequest::Save { server, login } => {
+                CredentialRequest::Save {
+                    server,
+                    account,
+                    secret,
+                } => {
                     // Linux 按地址加用户名区分条目；先删旧的，换用户名后不会留下两份。
                     let url = keychain_url(&server);
                     let delete = cx.delete_credentials(&url);
                     cx.spawn(async move |host, cx| {
                         let _ = delete.await;
-                        let write = cx.update(|cx| {
-                            cx.write_credentials(&url, login.account(), &login.to_secret())
-                        });
+                        let write = cx.update(|cx| cx.write_credentials(&url, &account, &secret));
                         let result = write.await.map_err(|err| err.to_string());
                         host.update(cx, |host, _| host.app.credentials_saved(server, result))
                     })
@@ -387,6 +394,28 @@ impl Shell {
                         &mut changed,
                     );
                     update_if_changed(
+                        &mut model.library_roots,
+                        &app.model.library_roots,
+                        &mut changed,
+                    );
+                    update_if_changed(
+                        &mut model.output_devices,
+                        &app.model.output_devices,
+                        &mut changed,
+                    );
+                    update_if_changed(
+                        &mut model.output_device,
+                        &app.model.output_device,
+                        &mut changed,
+                    );
+                    update_if_changed(&mut model.lyrics, &app.model.lyrics, &mut changed);
+                    update_if_changed(
+                        &mut model.remote_cache,
+                        &app.model.remote_cache,
+                        &mut changed,
+                    );
+                    update_if_changed(&mut model.scrobble, &app.model.scrobble, &mut changed);
+                    update_if_changed(
                         &mut model.library_path,
                         &app.model.library_path,
                         &mut changed,
@@ -399,6 +428,10 @@ impl Shell {
             );
             // 目录保存与 UI 偏好共用同一告警；只在真实保存后由 App 标记翻转。
             view.set_preferences_save_failed(save_failed, cx);
+            view.set_scope(app.audio.as_ref().map(|audio| {
+                let scope = audio.scope_reader();
+                Rc::new(move || scope.read()) as fb_ui::ScopeReader
+            }));
         });
     }
 }
@@ -442,7 +475,7 @@ mod tests {
 
     use fb_core::TrackId;
     use fb_library::TrackRecord;
-    use fb_ui::{LibraryFolder, UiAction};
+    use fb_ui::{LibraryFolder, OutputDeviceItem, UiAction};
     use gpui::{TestAppContext, VisualTestContext, px, size};
 
     use super::*;
@@ -540,6 +573,52 @@ mod tests {
             });
             assert_eq!(tracks_in_view(&handle, cx), 1);
         }
+    }
+
+    /// 新增模型字段却忘了在 `push_model` 里复制时，界面会一直显示旧值。
+    #[gpui::test]
+    fn every_host_field_reaches_the_view(cx: &mut TestAppContext) {
+        let (temp, app) = app_with_temp_dirs();
+        let handle = cx.open_window(size(px(1280.0), px(800.0)), move |window, cx| {
+            Shell::new(app, window, cx)
+        });
+        let device = OutputDeviceItem {
+            id: "usb".into(),
+            name: "USB DAC".into(),
+        };
+        cx.update(|app| {
+            handle
+                .update(app, |host, _, cx| {
+                    let app = &mut host.app;
+                    app.output_devices = vec![device.clone()];
+                    app.settings.output_device = Some(device.clone());
+                    app.settings.folders = vec![LibraryFolder {
+                        path: temp.path().to_string_lossy().into_owned(),
+                        ..LibraryFolder::default()
+                    }];
+                    app.settings.remote_cache_limit = 7 << 30;
+                    app.lyrics.lines = fb_core::parse_lyrics("la");
+                    app.scrobbling.view.pending = 3;
+                    host.push_model(cx);
+                    let expected = host.app.model.clone();
+                    host.view.update(cx, |view, cx| {
+                        view.update_model(
+                            |model| {
+                                assert_eq!(model.output_devices, std::slice::from_ref(&device));
+                                assert_eq!(model.output_device, Some(device.clone()));
+                                assert_eq!(model.library_roots.len(), 1);
+                                assert_eq!(model.library_roots, expected.library_roots);
+                                assert_eq!(model.remote_cache.limit_bytes, 7 << 30);
+                                assert_eq!(model.lyrics.len(), 1);
+                                assert_eq!(model.scrobble.pending, 3);
+                                false
+                            },
+                            cx,
+                        );
+                    });
+                })
+                .unwrap();
+        });
     }
 
     #[gpui::test]

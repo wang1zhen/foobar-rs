@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   WiX v4 MSI：per-machine 安装到 Program Files\foobar-rs，写开始菜单快捷方式。
-  构建：wix build -arch x64 -d Version=0.1.0 -d SourceDir=<发布目录> -o out.msi foobar-rs.wxs
+  构建：wix build -arch x64 -d Version=0.2.0 -d SourceDir=<发布目录> -o out.msi foobar-rs.wxs
   UpgradeCode 必须永久固定，修改后旧版本无法升级；ProductCode 由 WiX 每次构建生成
   （不写 ProductCode），配合 MajorUpgrade 实现升级/卸载旧版。
 -->

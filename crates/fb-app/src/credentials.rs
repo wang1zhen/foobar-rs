@@ -34,9 +34,18 @@ impl Login {
 
 /// 等窗口壳执行的钥匙串操作。
 pub enum CredentialRequest {
-    Load { server: String },
-    Save { server: String, login: Login },
-    Forget { server: String },
+    Load {
+        server: String,
+    },
+    Save {
+        server: String,
+        /// 钥匙串条目上可见的账号名。
+        account: String,
+        secret: Vec<u8>,
+    },
+    Forget {
+        server: String,
+    },
 }
 
 /// 钥匙串条目的键；加前缀以免和其他程序为同一网址保存的条目混淆。

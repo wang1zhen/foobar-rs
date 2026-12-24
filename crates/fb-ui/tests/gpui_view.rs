@@ -8,7 +8,8 @@ use fb_ui::gpui_view::{GpuiView, PreferencesChanged, ViewAction};
 use fb_ui::model::{
     AlbumItem, CoverImage, LibraryFolder, PlaybackStatus, PluginCommandItem, PluginImporterItem,
     PluginItem, PluginPanelItem, PluginSourceItem, PluginSourceResultItem, PluginSourceTrackItem,
-    RemoteAlbumItem, RemoteTrackItem, RemoteView, TagEditItem, TrackItem, UiAction, UiModel,
+    RemoteAlbumItem, RemoteCacheView, RemoteTrackItem, RemoteView, ScrobbleState, TagEditItem,
+    TrackItem, UiAction, UiModel,
 };
 use fb_ui::prefs::{LayoutPreset, UiPreferences};
 use fb_ui::{Command, KeyCombo, OutputDeviceItem};
@@ -1913,8 +1914,14 @@ fn settings_keyboard_focus_scrolls_controls_into_view(cx: &mut TestAppContext) {
         refresh(cx);
     }
     assert_inside_viewport(cx, "settings-shortcut-play_pause", "首条快捷键输入");
+    // 再 13 + 5 + 1 次到令牌输入，它起初在可视区下方。
+    for _ in 0..18 {
+        cx.simulate_keystrokes("tab");
+        refresh(cx);
+    }
+    assert_inside_viewport(cx, "settings-listenbrainz-token", "ListenBrainz 令牌输入");
 
-    // 反向：Shift+Tab 从关闭按钮回绕到最后一条快捷键的应用按钮。
+    // 反向：Shift+Tab 从关闭按钮回绕到最后一个按钮，再往前逐个经过服务设置。
     let (view, cx) = open(
         cx,
         UiModel::default(),
@@ -1926,6 +1933,16 @@ fn settings_keyboard_focus_scrolls_controls_into_view(cx: &mut TestAppContext) {
     open_settings_panel(cx);
     cx.simulate_keystrokes("shift-tab");
     refresh(cx);
+    assert_inside_viewport(cx, "settings-lastfm-authorize", "最后一个按钮");
+    for _ in 0..4 {
+        cx.simulate_keystrokes("shift-tab");
+        refresh(cx);
+    }
+    assert_inside_viewport(cx, "settings-listenbrainz-token", "ListenBrainz 令牌输入");
+    for _ in 0..7 {
+        cx.simulate_keystrokes("shift-tab");
+        refresh(cx);
+    }
     assert_inside_viewport(
         cx,
         "settings-shortcut-apply-layout_edit",
@@ -3384,6 +3401,10 @@ fn remote_connected_flow_search_album_track_more_and_disconnect(cx: &mut TestApp
     assert!(cx.debug_bounds("remote-track-t1").is_some());
 
     actions.borrow_mut().clear();
+    click(cx, "remote-cache");
+    assert_eq!(actions.borrow().as_slice(), &[UiAction::CacheRemoteTracks]);
+
+    actions.borrow_mut().clear();
     click(cx, "remote-track-t1");
     assert_eq!(
         actions.borrow().as_slice(),
@@ -4321,4 +4342,156 @@ fn selection_drives_batch_playlist_and_tag_actions(cx: &mut TestAppContext) {
             },
         }]
     );
+}
+
+#[gpui::test]
+fn now_playing_shows_lyrics_and_seeks_from_a_line(cx: &mut TestAppContext) {
+    let mut model = demo();
+    model.lyrics = fb_core::parse_lyrics("[00:00]第一句\n[00:50]第二句\n[01:30]第三句");
+    model.playback.duration_secs = 100.0;
+    model.playback.position_secs = 60.0;
+    let (view, cx) = open(cx, model, UiPreferences::default(), 1040.0, 640.0);
+    let (_recorder, actions, _prefs) = observe(&view, cx);
+    click(cx, "nav-now-playing");
+    assert!(cx.debug_bounds("spectrum").is_some());
+    assert!(
+        cx.debug_bounds("lyric-1-active").is_some(),
+        "60 秒时唱到第二句"
+    );
+    click(cx, "lyric-2");
+    assert_eq!(*actions.borrow(), [UiAction::Seek(0.9)]);
+
+    // 播放栏封面来回切换，没有侧栏时也能进出。
+    click(cx, "playbar-cover");
+    assert!(cx.debug_bounds("now-playing").is_none());
+    click(cx, "playbar-cover");
+    assert!(cx.debug_bounds("now-playing").is_some());
+
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.update_model(
+                |model| {
+                    model.lyrics.clear();
+                    true
+                },
+                cx,
+            );
+        });
+    });
+    refresh(cx);
+    assert!(cx.debug_bounds("lyrics-empty").is_some());
+}
+
+#[gpui::test]
+fn cache_and_scrobbling_settings_emit_actions(cx: &mut TestAppContext) {
+    let model = UiModel {
+        remote_cache: RemoteCacheView {
+            used_bytes: 1 << 30,
+            files: 3,
+            limit_bytes: 2 << 30,
+        },
+        ..UiModel::default()
+    };
+    let (view, cx) = open(cx, model, UiPreferences::default(), 1280.0, 2800.0);
+    let (_recorder, actions, _prefs) = observe(&view, cx);
+    open_settings_panel(cx);
+    click(cx, "settings-cache-limit-2");
+    click(cx, "settings-cache-clear");
+    click(cx, "settings-listenbrainz-connect");
+    click(cx, "settings-listenbrainz-token");
+    cx.simulate_input(" tok ");
+    cx.simulate_keystrokes("enter");
+    click(cx, "settings-lastfm-key");
+    cx.simulate_input("key");
+    click(cx, "settings-lastfm-authorize");
+    click(cx, "settings-lastfm-secret");
+    cx.simulate_input("shh");
+    click(cx, "settings-lastfm-authorize");
+    assert_eq!(
+        *actions.borrow(),
+        [
+            UiAction::SetRemoteCacheLimit(5 << 30),
+            UiAction::ClearRemoteCache,
+            UiAction::ConnectListenBrainz {
+                token: "tok".into()
+            },
+            UiAction::AuthorizeLastFm {
+                key: "key".into(),
+                secret: "shh".into()
+            },
+        ],
+        "空令牌和不完整的 Last.fm 凭据不提交"
+    );
+
+    actions.borrow_mut().clear();
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.update_model(
+                |model| {
+                    model.scrobble.listenbrainz = ScrobbleState::Connected { user: "ann".into() };
+                    model.scrobble.lastfm = ScrobbleState::AwaitingApproval;
+                    true
+                },
+                cx,
+            );
+        });
+    });
+    refresh(cx);
+    click(cx, "settings-listenbrainz-disconnect");
+    click(cx, "settings-lastfm-finish");
+    click(cx, "settings-lastfm-cancel");
+    assert_eq!(
+        *actions.borrow(),
+        [
+            UiAction::DisconnectListenBrainz,
+            UiAction::FinishLastFm,
+            UiAction::DisconnectLastFm,
+        ]
+    );
+}
+
+/// 没有动画帧可以依赖时（暂停、停止），歌词也要滚到当前行。
+#[gpui::test]
+fn lyrics_scroll_to_the_current_line_while_not_playing(cx: &mut TestAppContext) {
+    let lyrics = |name: &str| {
+        let text: String = (0..60)
+            .map(|line| format!("[00:{line:02}]{name}{line}\n"))
+            .collect();
+        fb_core::parse_lyrics(&text)
+    };
+    let mut model = demo();
+    model.lyrics = lyrics("a");
+    model.playback.status = PlaybackStatus::Paused;
+    model.playback.duration_secs = 60.0;
+    model.playback.position_secs = 0.0;
+    let (view, cx) = open(cx, model, UiPreferences::default(), 1040.0, 640.0);
+    let visible = |cx: &mut VisualTestContext, line: &'static str| {
+        let (area, line) = (bounds(cx, "lyrics"), bounds(cx, line));
+        line.top() >= area.top() - px(1.0) && line.bottom() <= area.bottom() + px(1.0)
+    };
+    click(cx, "nav-now-playing");
+    assert!(visible(cx, "lyric-0-active"), "进入页面时");
+
+    let set = |cx: &mut VisualTestContext, position: f32, name: &'static str| {
+        let lines = lyrics(name);
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.update_model(
+                    |model| {
+                        model.playback.position_secs = position;
+                        model.lyrics = lines;
+                        true
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+    };
+    set(cx, 59.0, "a");
+    assert!(visible(cx, "lyric-59-active"), "跳到末尾");
+    set(cx, 0.0, "a");
+    assert!(visible(cx, "lyric-0-active"), "停止后回到开头");
+    set(cx, 30.0, "b");
+    assert!(visible(cx, "lyric-30-active"), "跳转后");
 }

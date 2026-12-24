@@ -45,7 +45,7 @@ pub(crate) fn read(path: &Path) -> std::io::Result<CueSheet> {
 
 /// Sheets carry no encoding: UTF-8 (or a BOM) first, then a guess, which covers
 /// the usual Shift-JIS, GBK and Big5 rips.
-fn decode(bytes: &[u8]) -> String {
+pub(crate) fn decode(bytes: &[u8]) -> String {
     if encoding_rs::Encoding::for_bom(bytes).is_none()
         && let Ok(text) = std::str::from_utf8(bytes)
     {

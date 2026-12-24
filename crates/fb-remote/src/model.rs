@@ -184,3 +184,60 @@ pub(crate) struct AlbumList2Response {
 
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct EmptyResponse {}
+
+/// Payload of `getLyricsBySongId`.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct LyricsResponse {
+    #[serde(rename = "lyricsList", default)]
+    list: LyricsList,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LyricsList {
+    #[serde(rename = "structuredLyrics", default)]
+    lyrics: Vec<StructuredLyrics>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StructuredLyrics {
+    #[serde(default)]
+    synced: bool,
+    /// Milliseconds; positive values show the lyrics earlier.
+    #[serde(default)]
+    offset: i64,
+    #[serde(default)]
+    line: Vec<StructuredLine>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StructuredLine {
+    #[serde(default)]
+    start: Option<u64>,
+    #[serde(default)]
+    value: String,
+}
+
+impl LyricsResponse {
+    pub(crate) fn into_lines(self) -> Vec<fb_core::LyricLine> {
+        let mut lyrics = self.list.lyrics;
+        // Stable: the server's first choice wins among equals.
+        lyrics.sort_by_key(|lyrics| !lyrics.synced);
+        let Some(lyrics) = lyrics.into_iter().next() else {
+            return Vec::new();
+        };
+        let (synced, offset) = (lyrics.synced, lyrics.offset);
+        lyrics
+            .line
+            .into_iter()
+            .map(|line| fb_core::LyricLine {
+                time: synced.then(|| {
+                    let start = line.start.unwrap_or(0);
+                    std::time::Duration::from_millis(
+                        start.saturating_add_signed(offset.saturating_neg()),
+                    )
+                }),
+                text: line.value,
+            })
+            .collect()
+    }
+}

@@ -11,7 +11,7 @@ license.workspace = true
 blake3 = "1.8"
 chardetng = "1"
 encoding_rs = "0.8"
-fb-core = { path = "../fb-core", version = "0.1.0" }
+fb-core = { path = "../fb-core", version = "0.2.0" }
 globset = "0.4"
 lofty = "0.25"
 rusqlite = { version = "0.41", features = ["bundled"] }

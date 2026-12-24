@@ -61,7 +61,8 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
             echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            echo "version=0.1.0" >> "$GITHUB_OUTPUT"
+            version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+            echo "version=$version" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build
@@ -195,6 +196,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -210,13 +213,12 @@ jobs:
           ( cd artifacts && sha256sum -- * \
               | grep -v ' SHA256SUMS$' \
               | LC_ALL=C sort -k2 > .sums && mv .sums SHA256SUMS )
-          # 本 job 无 checkout，显式 -R 指定仓库（gh 无法从 cwd 推断）。
           # 非幂等：同 tag 已有 release 时 create 会失败，重发请用新版本号；
           # --clobber 只替换同名 asset，不删除 release 上的旧 asset。
           gh release create "$GITHUB_REF_NAME" \
             -R "$GITHUB_REPOSITORY" \
             --draft \
             --title "foobar-rs ${GITHUB_REF_NAME#v}" \
-            --generate-notes
+            --notes-file RELEASE_NOTES.md
           find artifacts -type f -print0 \
             | xargs -0 -r gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber

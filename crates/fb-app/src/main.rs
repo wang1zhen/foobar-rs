@@ -8,7 +8,10 @@ mod covers;
 mod credentials;
 mod hotkeys;
 mod library_worker;
+mod lyrics;
+mod offline;
 mod plugin_worker;
+mod scrobbling;
 mod settings;
 mod shell;
 mod tray;
@@ -64,10 +67,8 @@ use souvlaki::{
 const UP_NEXT_LIMIT: usize = 5;
 /// 边下边播前先缓冲的字节数。
 const REMOTE_PREBUFFER: u64 = 512 * 1024;
-/// 启动时清理的 `.part` 至少要这么旧，避免删掉另一个实例正在写的文件。
-const STALE_PART_AGE: Duration = Duration::from_secs(60 * 60);
-/// 远程缓存上限；只按文件修改时间淘汰最旧的。
-const REMOTE_CACHE_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
+/// 没下完的文件保留这么久，期间再次播放可以接着下。
+const STALE_PART_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// 后台扫描完成后回传的一份结果。
 struct ScanOutcome {
@@ -198,6 +199,9 @@ struct App {
     remote_covers: HashSet<String>,
     remote_now_playing: Option<String>,
     remote_scrobbled: HashSet<String>,
+    offline: offline::Offline,
+    lyrics: lyrics::Lyrics,
+    scrobbling: scrobbling::Scrobbling,
     scrobble_seq: u64,
     remote_scrobble_pending: HashMap<String, u64>,
     media: Option<MediaControls>,
@@ -273,7 +277,7 @@ impl App {
             }
         };
 
-        let app = Self {
+        let mut app = Self {
             library: LibraryWorker::spawn(library)?,
             snapshot,
             covers: Covers::default(),
@@ -306,6 +310,9 @@ impl App {
             remote_covers: HashSet::new(),
             remote_now_playing: None,
             remote_scrobbled: HashSet::new(),
+            offline: offline::Offline::default(),
+            lyrics: lyrics::Lyrics::default(),
+            scrobbling: scrobbling::Scrobbling::new(&dirs.data),
             scrobble_seq: 0,
             remote_scrobble_pending: HashMap::new(),
             media: None,
@@ -335,6 +342,7 @@ impl App {
             status: (!notes.is_empty()).then(|| notes.join("；")),
             settings_save_failed: false,
         };
+        app.refresh_cache_view();
         Ok(app)
     }
 
@@ -350,6 +358,7 @@ impl App {
             self.start_scan_all();
         }
         self.reload_plugins();
+        self.load_scrobble_credentials();
         if let Some(server) = self.settings.remote_server.clone() {
             self.credential_requests
                 .push(CredentialRequest::Load { server });
@@ -433,6 +442,11 @@ impl App {
         self.model
             .output_device
             .clone_from(&self.settings.output_device);
+        if self.model.lyrics != self.lyrics.lines {
+            self.model.lyrics.clone_from(&self.lyrics.lines);
+        }
+        self.model.remote_cache = self.cache_view();
+        self.model.scrobble.clone_from(&self.scrobbling.view);
         self.model.status = self.status.clone();
         rebuilt
     }
@@ -486,6 +500,16 @@ impl App {
             UiAction::BrowseLibraryFolder(index) => self.browse_library_folder(index),
             UiAction::ScanLibrary => self.start_scan_all(),
             UiAction::PlayTrack(id) => self.play_track(&id),
+            UiAction::SetRemoteCacheLimit(limit) => self.set_cache_limit(limit),
+            UiAction::ClearRemoteCache => self.clear_remote_cache(),
+            UiAction::CacheRemoteTracks => self.toggle_offline(),
+            UiAction::ConnectListenBrainz { token } => self.connect_listenbrainz(token),
+            UiAction::DisconnectListenBrainz => {
+                self.disconnect_scrobbling(fb_remote::Service::ListenBrainz);
+            }
+            UiAction::AuthorizeLastFm { key, secret } => self.authorize_lastfm(key, secret),
+            UiAction::FinishLastFm => self.finish_lastfm(),
+            UiAction::DisconnectLastFm => self.disconnect_scrobbling(fb_remote::Service::LastFm),
             UiAction::PlayTracks { tracks, start } => self.play_tracks(&tracks, start),
             UiAction::PlayAlbum(key) => self.play_album(&key),
             UiAction::TogglePlay => self.toggle_play(),
@@ -1520,7 +1544,7 @@ impl App {
         self.invalidate_audio();
     }
 
-    /// 放弃当前下载；仍在进行时通知远程线程取消并删除临时文件。
+    /// 放弃当前下载；仍在进行时通知远程线程取消，已收到的部分留着以后接着下。
     fn clear_download(&mut self) {
         if self.remote_downloading.take().is_some()
             && let Some(remote) = &self.remote
@@ -1567,6 +1591,7 @@ impl App {
             .cloned()
             .or_else(|| cache_path.is_file().then(|| cache_path.clone()));
         if let Some(path) = cached {
+            offline::touch(&path);
             self.remote_cache.insert(id.to_owned(), path.clone());
             self.clear_download();
             self.playback.resume();
@@ -1576,6 +1601,7 @@ impl App {
         }
 
         self.clear_download();
+        self.pause_offline();
         self.playback.pause();
         self.download_seq = self.download_seq.wrapping_add(1);
         let request = self.download_seq;
@@ -1630,22 +1656,6 @@ impl App {
             .queue()
             .current_track()
             .map(|track| track.id.as_str())
-    }
-
-    fn trim_remote_cache(&mut self) {
-        let keep = match self.playback.queue().current_track() {
-            Some(track) if matches!(&track.location, MediaLocation::Remote { .. }) => {
-                self.remote_cache.get(track.id.as_str()).cloned()
-            }
-            _ => None,
-        };
-        // 旧版文件在 cache/remote 根目录，新文件在 server 子目录；统一按总量淘汰。
-        let entries = collect_cache_entries(&self.remote_cache_dir);
-        for path in cache_files_to_evict(&entries, REMOTE_CACHE_LIMIT, keep.as_deref()) {
-            if fs::remove_file(&path).is_ok() {
-                self.remote_cache.retain(|_, cached| cached != &path);
-            }
-        }
     }
 
     fn send_audio(&mut self, command: AudioCommand) {
@@ -2695,6 +2705,7 @@ impl App {
             self.handle_remote_event(event);
         }
         self.start_growing_playback();
+        self.continue_offline();
     }
 
     fn clear_remote_covers(&mut self) {
@@ -2746,7 +2757,9 @@ impl App {
                 self.remote_view.selected_album = None;
                 self.remote_view.has_more = false;
                 self.remote_view.loading = false;
+                self.refresh_cache_view();
             }
+            RemoteEvent::Lyrics { id, lines, .. } => self.remote_lyrics(&id, lines),
             RemoteEvent::CoverArt { id, data, .. } => {
                 self.covers.insert(id, covers::decode(&data));
             }
@@ -2756,6 +2769,7 @@ impl App {
                 self.remote_view.tracks = songs.iter().map(remote_track_item).collect();
                 self.remote_view.selected_album = Some(album_id);
                 self.remote_view.loading = false;
+                self.refresh_cache_view();
             }
             RemoteEvent::Downloaded {
                 request, id, path, ..
@@ -2784,6 +2798,9 @@ impl App {
     fn handle_remote_error(&mut self, operation: RemoteOperation, message: String) {
         match operation {
             RemoteOperation::Download { request, id } => {
+                if self.finish_offline(request, Some(&message)) {
+                    return;
+                }
                 // 旧 request 的同 id 失败不能取消新下载。
                 if download_reply_matches(
                     self.remote_downloading.as_deref(),
@@ -2819,6 +2836,7 @@ impl App {
     }
 
     fn handle_downloaded(&mut self, request: u64, id: String, path: PathBuf) {
+        self.finish_offline(request, None);
         let matches = download_reply_matches(
             self.remote_downloading.as_deref(),
             self.remote_download_request,
@@ -2906,8 +2924,11 @@ impl App {
         };
         match self.remote_login.take() {
             Some(login) => {
-                self.credential_requests
-                    .push(CredentialRequest::Save { server, login });
+                self.credential_requests.push(CredentialRequest::Save {
+                    server,
+                    account: login.account().to_owned(),
+                    secret: login.to_secret(),
+                });
             }
             None => self.forget_credentials(),
         }
@@ -2923,6 +2944,9 @@ impl App {
 
     /// 钥匙串确实写入后才记下服务器地址，下次启动据此自动连接。
     fn credentials_saved(&mut self, server: String, result: Result<(), String>) {
+        if self.scrobble_credentials_saved(&server, &result) {
+            return;
+        }
         match result {
             Ok(()) => {
                 // 换服务器时一并清掉旧条目。
@@ -2937,6 +2961,9 @@ impl App {
     }
 
     fn credentials_loaded(&mut self, server: &str, result: Result<Option<Vec<u8>>, String>) {
+        if self.scrobble_credentials_loaded(server, &result) {
+            return;
+        }
         // 等待钥匙串解锁期间用户可能已手动连接。
         if self.remote_server_key.is_some() {
             return;
@@ -2998,6 +3025,7 @@ impl App {
     }
 
     fn reset_remote_playback_state(&mut self) {
+        self.cancel_offline();
         self.clear_download();
         self.remote_now_playing = None;
         self.remote_scrobbled.clear();
@@ -3896,6 +3924,7 @@ fn audio_event_matches(expected: Option<PlaybackToken>, event: &AudioEvent) -> b
 fn remote_event_session(event: &RemoteEvent) -> u64 {
     match event {
         RemoteEvent::Connected { session, .. }
+        | RemoteEvent::Lyrics { session, .. }
         | RemoteEvent::Albums { session, .. }
         | RemoteEvent::Search { session, .. }
         | RemoteEvent::AlbumTracks { session, .. }
@@ -3946,7 +3975,7 @@ fn remove_stale_parts(root: &Path, now: SystemTime) {
 }
 
 /// 收集 `cache/remote` 根目录旧文件与各 server 子目录内的文件，统一参与上限淘汰。
-/// 正在写入的 `.part` 临时文件不参与，避免淘汰任务删掉活动下载。
+/// 没下完的 `.part` 也占空间，一并计算。
 fn collect_cache_entries(root: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
     let mut entries = Vec::new();
     let Ok(read) = fs::read_dir(root) else {
@@ -3964,7 +3993,7 @@ fn collect_cache_entries(root: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
                 let Ok(metadata) = file.metadata() else {
                     continue;
                 };
-                if metadata.is_file() && !is_partial_download(&file.path()) {
+                if metadata.is_file() && !is_part_info(&file.path()) {
                     entries.push((
                         file.path(),
                         metadata.len(),
@@ -3972,7 +4001,7 @@ fn collect_cache_entries(root: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
                     ));
                 }
             }
-        } else if metadata.is_file() && !is_partial_download(&entry.path()) {
+        } else if metadata.is_file() && !is_part_info(&entry.path()) {
             entries.push((
                 entry.path(),
                 metadata.len(),
@@ -3984,16 +4013,19 @@ fn collect_cache_entries(root: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
 }
 
 fn is_partial_download(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("part"))
+    path.extension().is_some_and(|ext| ext == "part") || is_part_info(path)
+}
+
+/// 断点续传的说明文件，只有几十字节。
+fn is_part_info(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "partinfo")
 }
 
 /// 从最旧文件开始淘汰，直到总量不超过上限；`keep` 永不删除。
 fn cache_files_to_evict(
     entries: &[(PathBuf, u64, SystemTime)],
     limit: u64,
-    keep: Option<&Path>,
+    keep: &[PathBuf],
 ) -> Vec<PathBuf> {
     let mut total: u64 = entries.iter().map(|(_, size, _)| *size).sum();
     if total <= limit {
@@ -4006,7 +4038,7 @@ fn cache_files_to_evict(
         if total <= limit {
             break;
         }
-        if keep == Some(path.as_path()) {
+        if keep.contains(&path) {
             continue;
         }
         evicted.push(path);
@@ -4440,7 +4472,7 @@ fn main() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn record(id: &str, title: &str, artist: Option<&str>, album: Option<&str>) -> TrackRecord {
@@ -4494,7 +4526,7 @@ mod tests {
         assert_eq!(model.tracks[0].id, "local:/a.flac");
     }
 
-    fn test_app() -> (tempfile::TempDir, App) {
+    pub(super) fn test_app() -> (tempfile::TempDir, App) {
         let temp = tempfile::tempdir().unwrap();
         let dirs = Dirs {
             config: temp.path().join("config"),
@@ -4530,8 +4562,8 @@ mod tests {
         let event = connected(&app);
         app.handle_remote_event(event);
         let server = match app.credential_requests.pop() {
-            Some(CredentialRequest::Save { server, login }) => {
-                assert!(login == remote_login());
+            Some(CredentialRequest::Save { server, secret, .. }) => {
+                assert!(Login::from_secret(&secret) == Some(remote_login()));
                 server
             }
             _ => panic!("应请求保存"),
@@ -4884,6 +4916,7 @@ mod tests {
             selected_album: Some("a".into()),
             query: "rain".into(),
             has_more: true,
+            ..RemoteView::default()
         };
 
         apply_remote_error(&mut view, "boom".into());
@@ -4951,7 +4984,7 @@ mod tests {
             fs::write(path, b"x").unwrap();
         }
         remove_stale_parts(dir.path(), SystemTime::now());
-        assert!(server.join("b.part").exists(), "刚写过的可能属于另一个实例");
+        assert!(server.join("b.part").exists(), "以后还能接着下");
         remove_stale_parts(dir.path(), SystemTime::now() + STALE_PART_AGE * 2);
         assert!(!dir.path().join("a.part").exists());
         assert!(!server.join("b.part").exists());
@@ -5422,17 +5455,17 @@ mod tests {
             (PathBuf::from("/c/c"), 300, time(3)),
         ];
 
-        assert!(cache_files_to_evict(&entries, 1_000, None).is_empty());
+        assert!(cache_files_to_evict(&entries, 1_000, &[]).is_empty());
         assert_eq!(
-            cache_files_to_evict(&entries, 700, None),
+            cache_files_to_evict(&entries, 700, &[]),
             vec![PathBuf::from("/c/a")]
         );
         assert_eq!(
-            cache_files_to_evict(&entries, 700, Some(Path::new("/c/a"))),
+            cache_files_to_evict(&entries, 700, &[PathBuf::from("/c/a")]),
             vec![PathBuf::from("/c/b")]
         );
         assert_eq!(
-            cache_files_to_evict(&entries, 100, Some(Path::new("/c/a"))),
+            cache_files_to_evict(&entries, 100, &[PathBuf::from("/c/a")]),
             vec![PathBuf::from("/c/b"), PathBuf::from("/c/c")]
         );
     }
@@ -5452,16 +5485,11 @@ mod tests {
         fs::write(&nested_part, b"xxxxxxx").unwrap();
 
         let entries = collect_cache_entries(dir.path());
-        assert_eq!(entries.len(), 2, "活动下载的 .part 不参与缓存统计");
+        assert_eq!(entries.len(), 4, "没下完的文件也占空间");
         let total: u64 = entries.iter().map(|(_, size, _)| *size).sum();
-        assert_eq!(total, 10);
-        assert!(entries.iter().any(|(path, ..)| path == &legacy));
-        assert!(entries.iter().any(|(path, ..)| path == &nested));
-        assert!(!entries.iter().any(|(path, ..)| path == &legacy_part));
-        assert!(!entries.iter().any(|(path, ..)| path == &nested_part));
-
-        let evicted = cache_files_to_evict(&entries, 0, None);
-        assert!(!evicted.contains(&legacy_part));
+        assert_eq!(total, 22);
+        let evicted = cache_files_to_evict(&entries, 0, std::slice::from_ref(&nested_part));
+        assert_eq!(evicted.len(), 3, "正在下载的不淘汰");
         assert!(!evicted.contains(&nested_part));
     }
 

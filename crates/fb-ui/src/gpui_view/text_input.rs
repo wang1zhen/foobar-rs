@@ -154,11 +154,11 @@ impl TextInput {
         self
     }
 
-    /// 外部把草稿重置为已提交值（Esc 取消/模型刷新）；不触发提交事件。
     pub(crate) fn set_placeholder(&mut self, placeholder: impl Into<SharedString>) {
         self.placeholder = placeholder.into();
     }
 
+    /// 外部把草稿重置为已提交值（Esc 取消/模型刷新）；不触发提交事件。
     pub(crate) fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         let content = text.into();
         if self.reject_control_chars(&content, cx)

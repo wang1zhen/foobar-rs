@@ -9,6 +9,7 @@ mod browse;
 mod covers;
 mod glyphs;
 mod layout_edit;
+mod now_playing;
 mod playlists;
 mod plugins;
 mod radio;
@@ -16,6 +17,7 @@ mod remote;
 mod settings;
 mod settings_audio;
 mod settings_columns;
+mod settings_services;
 mod settings_shortcuts;
 mod tags;
 mod text_input;
@@ -42,6 +44,8 @@ use self::browse::BrowseState;
 use self::covers::CoverCache;
 use self::glyphs::{Glyph, icon};
 use self::layout_edit::{LayoutEditState, ResizeEdge};
+use self::now_playing::NowPlayingState;
+pub use self::now_playing::ScopeReader;
 use self::playlists::PlaylistsState;
 use self::plugins::PluginsState;
 use self::radio::RadioState;
@@ -71,16 +75,20 @@ enum ViewKind {
     Folders,
     Playlists,
     Sources,
+    NowPlaying,
 }
 
 impl ViewKind {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Albums,
         Self::Tracks,
         Self::Folders,
         Self::Playlists,
         Self::Sources,
+        Self::NowPlaying,
     ];
+    /// 标题胶囊放不下全部；“正在播放”从侧栏或播放栏封面进入。
+    const PILLS: usize = 5;
 
     /// 导航行与标题胶囊的测试 selector。
     fn selectors(self) -> (&'static str, &'static str) {
@@ -90,6 +98,7 @@ impl ViewKind {
             Self::Folders => ("nav-folders", "view-pill-4"),
             Self::Playlists => ("nav-playlists", "view-pill-2"),
             Self::Sources => ("nav-sources", "view-pill-3"),
+            Self::NowPlaying => ("nav-now-playing", ""),
         }
     }
 
@@ -100,6 +109,7 @@ impl ViewKind {
             Self::Folders => "文件夹",
             Self::Playlists => "播放列表",
             Self::Sources => "远程源",
+            Self::NowPlaying => "正在播放",
         }
     }
 
@@ -110,6 +120,7 @@ impl ViewKind {
             Self::Folders => "文件夹",
             Self::Playlists => "播放列表",
             Self::Sources => "来源",
+            Self::NowPlaying => "正在播放",
         }
     }
 
@@ -120,6 +131,7 @@ impl ViewKind {
             Self::Folders => Glyph::Folder,
             Self::Playlists => Glyph::Playlist,
             Self::Sources => Glyph::Remote,
+            Self::NowPlaying => Glyph::Play,
         }
     }
 
@@ -131,6 +143,7 @@ impl ViewKind {
             Self::Folders => "文件夹",
             Self::Playlists => "播放列表",
             Self::Sources => "来源",
+            Self::NowPlaying => "正在播放",
         }
     }
 }
@@ -177,7 +190,7 @@ struct Focus {
     prefs_retry: FocusHandle,
     add_folder: FocusHandle,
     scan: FocusHandle,
-    nav: [FocusHandle; 5],
+    nav: [FocusHandle; 6],
     pills: [FocusHandle; 5],
     filters: [FocusHandle; 3],
     prev: FocusHandle,
@@ -188,6 +201,7 @@ struct Focus {
     repeat: FocusHandle,
     edit_tags: FocusHandle,
     convert: FocusHandle,
+    now_playing: FocusHandle,
     seek: FocusHandle,
     volume: FocusHandle,
 }
@@ -215,6 +229,7 @@ impl Focus {
             repeat: handle(),
             edit_tags: handle(),
             convert: handle(),
+            now_playing: handle(),
             seek: handle(),
             volume: handle(),
         }
@@ -276,6 +291,7 @@ pub struct GpuiView {
     search_caches: SearchCaches,
     list_revision: ListRevision,
     settings: SettingsState,
+    now_playing: NowPlayingState,
     playlists: PlaylistsState,
     browse: BrowseState,
     radio: RadioState,
@@ -336,6 +352,7 @@ impl GpuiView {
             },
             list_revision,
             settings,
+            now_playing: NowPlayingState::new(),
             playlists,
             browse,
             radio,
@@ -570,6 +587,7 @@ impl GpuiView {
             || f.repeat.is_focused(window)
             || f.edit_tags.is_focused(window)
             || f.convert.is_focused(window)
+            || f.now_playing.is_focused(window)
             || f.nav.iter().any(|handle| handle.is_focused(window))
             || f.pills.iter().any(|handle| handle.is_focused(window))
             || f.filters.iter().any(|handle| handle.is_focused(window))
@@ -940,7 +958,12 @@ impl GpuiView {
             )
     }
 
-    fn render_body(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_body(
+        &mut self,
+        window: &mut Window,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let preset = self.prefs.preset;
         div()
             .flex_1()
@@ -948,7 +971,7 @@ impl GpuiView {
             .min_w_0()
             .flex()
             .when(preset.show_nav(), |el| el.child(self.render_nav(p, cx)))
-            .child(self.render_content(p, cx))
+            .child(self.render_content(window, p, cx))
             .when(preset.show_inspector(), |el| {
                 el.child(self.render_inspector(p, cx))
             })
@@ -1030,10 +1053,16 @@ impl GpuiView {
             ViewKind::Folders => grouped(self.model.library_roots.len()),
             ViewKind::Playlists => grouped(self.model.playlists.len()),
             ViewKind::Sources => grouped(self.model.sources.len()),
+            ViewKind::NowPlaying => String::new(),
         }
     }
 
-    fn render_content(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_content(
+        &mut self,
+        window: &mut Window,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let view = self.view;
         let body = match view {
             ViewKind::Albums | ViewKind::Tracks | ViewKind::Folders => {
@@ -1041,6 +1070,7 @@ impl GpuiView {
             }
             ViewKind::Playlists => self.render_playlists_view(p, cx),
             ViewKind::Sources => self.render_sources_view(p, cx),
+            ViewKind::NowPlaying => self.render_now_playing(window, p, cx),
         };
         div()
             .id("content")
@@ -1069,9 +1099,11 @@ impl GpuiView {
             ViewKind::Folders => format!("{} 个音乐目录", grouped(self.model.library_roots.len())),
             ViewKind::Playlists => format!("{} 个播放列表", grouped(self.model.playlists.len())),
             ViewKind::Sources => format!("{} 个来源", grouped(self.model.sources.len())),
+            ViewKind::NowPlaying => "频谱与歌词".to_owned(),
         };
         let pills: Vec<_> = ViewKind::ALL
             .into_iter()
+            .take(ViewKind::PILLS)
             .enumerate()
             .map(|(index, target)| {
                 view_pill(
@@ -2214,6 +2246,24 @@ impl GpuiView {
                             .gap(px(SPACE_M))
                             .child(
                                 div()
+                                    .id("playbar-cover")
+                                    .debug_selector(|| "playbar-cover".into())
+                                    .track_focus(&self.focus.now_playing)
+                                    .role(Role::Button)
+                                    .aria_label("频谱与歌词")
+                                    .cursor_pointer()
+                                    .focus_visible(|style| {
+                                        style.border_2().border_color(color(palette.primary))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        // 再点一次回到曲目列表；没有侧栏的布局也能离开。
+                                        let target = if this.view == ViewKind::NowPlaying {
+                                            ViewKind::Tracks
+                                        } else {
+                                            ViewKind::NowPlaying
+                                        };
+                                        this.set_view(target, cx);
+                                    }))
                                     .relative()
                                     .size(px(cover_side))
                                     .flex_none()
@@ -2487,7 +2537,7 @@ impl Render for GpuiView {
                 .when(self.layout.editing, |el| {
                     el.child(self.render_edit_banner(&p, cx))
                 })
-                .child(self.render_body(&p, cx))
+                .child(self.render_body(window, &p, cx))
                 .child(self.render_playbar(&p, window, cx));
         }
         root

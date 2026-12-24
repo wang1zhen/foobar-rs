@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# 构建 Linux 发布目录、tar.gz 和 deb。用法: VERSION=0.1.0 packaging/linux/package.sh
+# 构建 Linux 发布目录、tar.gz 和 deb。用法: VERSION=0.2.0 packaging/linux/package.sh
 # deb 手工用 ar/tar 组装，不依赖 dpkg-deb。
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-version="${VERSION:-0.1.0}"
+version="${VERSION:-0.2.0}"
 name="foobar-rs-$version-linux-x86_64"
 stage="$root/dist/$name"
 

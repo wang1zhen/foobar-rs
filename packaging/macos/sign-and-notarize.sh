@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# 可选签名/公证 macOS 产物。用法: VERSION=0.1.0 packaging/macos/sign-and-notarize.sh [FoobarRS.app] [zip]
+# 可选签名/公证 macOS 产物。用法: VERSION=0.2.0 packaging/macos/sign-and-notarize.sh [FoobarRS.app] [zip]
 # 未设置 APPLE_SIGNING_IDENTITY / APPLE_* 时打印跳过并退出 0。
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-version="${VERSION:-0.1.0}"
+version="${VERSION:-0.2.0}"
 arch="$(uname -m)"
 app="${1:-$root/dist/FoobarRS.app}"
 zip_in="${2:-}"

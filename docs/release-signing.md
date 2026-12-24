@@ -21,16 +21,16 @@ Linux 包没有签名仓库（无 `Release`/`InRelease`），只提供 `SHA256SU
 的 `libasound2t64` 改名。
 
 ```sh
-VERSION=0.1.0 packaging/linux/package.sh
-VERSION=0.1.0 packaging/linux/appimage.sh   # 无 appimagetool 时跳过
+VERSION=0.2.0 packaging/linux/package.sh
+VERSION=0.2.0 packaging/linux/appimage.sh   # 无 appimagetool 时跳过
 cd dist && sha256sum -c SHA256SUMS
-ar t foobar-rs_0.1.0_amd64.deb              # debian-binary control.tar.gz data.tar.gz
+ar t foobar-rs_0.2.0_amd64.deb              # debian-binary control.tar.gz data.tar.gz
 ```
 
 校验安装（需要 root，会写入 `/usr`）：
 
 ```sh
-sudo apt install ./foobar-rs_0.1.0_amd64.deb   # 或 sudo dpkg -i ... && sudo apt -f install
+sudo apt install ./foobar-rs_0.2.0_amd64.deb   # 或 sudo dpkg -i ... && sudo apt -f install
 sudo apt remove foobar-rs
 ```
 
@@ -43,7 +43,7 @@ sudo apt remove foobar-rs
 ```powershell
 $env:WINDOWS_CERT_PFX = 'C:\path\codesign.pfx'
 $env:WINDOWS_CERT_PASSWORD = '***'
-$env:VERSION = '0.1.0'
+$env:VERSION = '0.2.0'
 ./packaging/windows/package.ps1
 ```
 
@@ -77,8 +77,8 @@ Windows job 失败，以便暴露 WXS 错误。
 本地校验：
 
 ```powershell
-Get-AuthenticodeSignature .\dist\foobar-rs-0.1.0-windows-x86_64.zip   # zip 本身不签名
-Get-AuthenticodeSignature .\dist\foobar-rs-0.1.0-windows-x86_64.msi
+Get-AuthenticodeSignature .\dist\foobar-rs-0.2.0-windows-x86_64.zip   # zip 本身不签名
+Get-AuthenticodeSignature .\dist\foobar-rs-0.2.0-windows-x86_64.msi
 ```
 
 ## macOS（codesign + notarization）
@@ -86,7 +86,7 @@ Get-AuthenticodeSignature .\dist\foobar-rs-0.1.0-windows-x86_64.msi
 本机需在 Keychain 里有 `Developer ID Application` 证书，并安装 Xcode 命令行工具。
 
 ```sh
-VERSION=0.1.0 packaging/macos/package.sh     # 构建、签名、打 zip/dmg、公证（按环境变量）
+VERSION=0.2.0 packaging/macos/package.sh     # 构建、签名、打 zip/dmg、公证（按环境变量）
 ```
 
 `package.sh` 结尾调用 `sign-and-notarize.sh`，行为：

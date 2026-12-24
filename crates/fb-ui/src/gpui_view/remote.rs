@@ -44,6 +44,7 @@ pub(crate) struct RemoteState {
     focus_disconnect: FocusHandle,
     focus_search: FocusHandle,
     focus_back: FocusHandle,
+    focus_cache: FocusHandle,
     focus_more: FocusHandle,
     focuses: HashMap<(Slot, String), FocusHandle>,
     back_to_albums: bool,
@@ -135,6 +136,7 @@ impl RemoteState {
             focus_disconnect: cx.focus_handle().tab_stop(true),
             focus_search: cx.focus_handle().tab_stop(true),
             focus_back: cx.focus_handle().tab_stop(true),
+            focus_cache: cx.focus_handle().tab_stop(true),
             focus_more: cx.focus_handle().tab_stop(true),
             focuses: HashMap::new(),
             back_to_albums: false,
@@ -201,6 +203,7 @@ impl RemoteState {
             || self.focus_disconnect.is_focused(window)
             || self.focus_search.is_focused(window)
             || self.focus_back.is_focused(window)
+            || self.focus_cache.is_focused(window)
             || self.focus_more.is_focused(window)
             || self
                 .focuses
@@ -683,6 +686,8 @@ impl GpuiView {
         let playing_id = self.model.playback.track_id.clone();
         let playing = self.model.playback.status.is_playing();
         let count = tracks.len();
+        let cached = &self.model.remote.cached;
+        let all_cached = tracks.iter().all(|track| cached.contains(&track.id));
         let back_focus = self.remote.focus_back.clone();
 
         let header = div()
@@ -726,7 +731,21 @@ impl GpuiView {
                                 format!("{album_artist} · {count} 首")
                             }),
                     ),
-            );
+            )
+            .child(remote_button(
+                "remote-cache",
+                match self.model.remote.caching {
+                    0 if all_cached => "已全部缓存",
+                    0 => "全部缓存",
+                    _ => "取消缓存",
+                },
+                ButtonTone::Tonal,
+                self.model.remote.caching > 0 || (!tracks.is_empty() && !all_cached),
+                &self.remote.focus_cache,
+                p,
+                cx,
+                |this, _window, cx| this.emit_action(cx, UiAction::CacheRemoteTracks),
+            ));
 
         let mut body = div()
             .flex()
@@ -756,6 +775,7 @@ impl GpuiView {
             let id = track.id.clone();
             let focus = self.remote.focus_for(Slot::Track, &id, cx);
             let is_playing = playing && playing_id.as_deref() == Some(id.as_str());
+            let is_cached = self.model.remote.cached.contains(&id);
             let fields = RowFields::from_remote(&track);
             let custom = crate::columns::custom_text(&fields, &custom_format)
                 .unwrap_or_else(|_| "格式错误".to_owned());
@@ -790,7 +810,11 @@ impl GpuiView {
                 let (text, tint, mono) = match column.field {
                     ColumnField::No => (fields.track_no.to_string(), p.on_surface_variant, true),
                     ColumnField::Title => (
-                        track.title.clone(),
+                        if is_cached {
+                            format!("↓ {}", track.title)
+                        } else {
+                            track.title.clone()
+                        },
                         if is_playing { p.primary } else { p.on_surface },
                         false,
                     ),
