@@ -5,13 +5,14 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-use fb_core::TrackId;
+use fb_core::{Segment, TrackId};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::tag::{Accessor, ItemKey};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
+use crate::cue::{self, CueSheet};
 use crate::{Cover, ScanError, ScanReport, TrackRecord};
 
 /// Cover images larger than this are ignored, whether embedded or on disk.
@@ -29,13 +30,21 @@ const COVER_NAMES: [&str; 9] = [
 ];
 
 /// Extensions we index, with the format label stored in the database.
-const FORMATS: [(&str, &str); 6] = [
+///
+/// The first six are decoded in-process, the others by `ffmpeg`.
+const FORMATS: [(&str, &str); 12] = [
     ("flac", "FLAC"),
     ("mp3", "MP3"),
     ("wav", "WAV"),
     ("ogg", "OGG"),
     ("m4a", "M4A"),
     ("aac", "AAC"),
+    ("opus", "OPUS"),
+    ("wv", "WAVPACK"),
+    ("ape", "APE"),
+    ("mpc", "MUSEPACK"),
+    ("aiff", "AIFF"),
+    ("aif", "AIFF"),
 ];
 
 /// Options for one library folder.
@@ -104,6 +113,7 @@ pub fn scan_dir_incremental(
     let mut report = ScanReport::default();
     let mut covers = CoverCache::default();
     let excludes = compile_excludes(&root, &options.excludes, &mut report);
+    let mut sheets = Vec::new();
     let max_depth = if options.recursive { usize::MAX } else { 1 };
     let walker = WalkDir::new(&root)
         .follow_links(false)
@@ -130,11 +140,19 @@ pub fn scan_dir_incremental(
         }
 
         let path = entry.into_path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("cue"))
+        {
+            sheets.push(path);
+            continue;
+        }
         let Some(format) = format_for(&path) else {
             continue;
         };
         if let Some(track) = known
             .get(&path)
+            .filter(|track| track.segment.is_none())
             .and_then(|track| reuse_track(track, &mut covers))
         {
             report.tracks.push(track);
@@ -149,9 +167,95 @@ pub fn scan_dir_incremental(
         }
     }
 
-    report.tracks.sort_by(|a, b| a.path.cmp(&b.path));
+    sheets.sort();
+    for sheet in sheets {
+        match cue::read(&sheet) {
+            Ok(content) => split_by_cue(&sheet, &content, &mut report.tracks),
+            Err(err) => report.errors.push(ScanError {
+                path: sheet,
+                message: err.to_string(),
+            }),
+        }
+    }
+    let start = |track: &TrackRecord| track.segment.map(|segment| segment.start);
+    report
+        .tracks
+        .sort_by(|a, b| (&a.path, start(a)).cmp(&(&b.path, start(b))));
     report.covers = covers.covers;
     report
+}
+
+/// Replaces audio files among `tracks` by the tracks `sheet` defines in them.
+///
+/// Files with a single track are left alone: their own tags are better.
+fn split_by_cue(path: &Path, sheet: &CueSheet, tracks: &mut Vec<TrackRecord>) {
+    for file in &sheet.files {
+        if file.tracks.len() < 2 {
+            continue;
+        }
+        let Some(index) = find_cue_audio(path, &file.name, tracks) else {
+            continue;
+        };
+        let audio = tracks.swap_remove(index);
+        for (position, entry) in file.tracks.iter().enumerate() {
+            let end = file.tracks.get(position + 1).map(|next| next.start);
+            let end_time = end.or(audio.duration);
+            let artist = entry.performer.clone().or_else(|| sheet.performer.clone());
+            tracks.push(TrackRecord {
+                id: TrackId::new(format!("cue:{}#{}", path.to_string_lossy(), entry.number)),
+                segment: Some(Segment {
+                    start: entry.start,
+                    end,
+                }),
+                title: entry
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| format!("Track {:02}", entry.number)),
+                artist: artist.or_else(|| audio.artist.clone()),
+                album: sheet.title.clone().or_else(|| audio.album.clone()),
+                album_artist: sheet
+                    .performer
+                    .clone()
+                    .or_else(|| audio.album_artist.clone()),
+                track_no: Some(entry.number),
+                disc_no: sheet.disc_no.or(audio.disc_no),
+                year: sheet.year.or(audio.year),
+                duration: end_time.map(|end| end.saturating_sub(entry.start)),
+                rg_track_gain: entry.gain,
+                rg_track_peak: entry.peak,
+                rg_album_gain: sheet.album_gain.or(audio.rg_album_gain),
+                rg_album_peak: sheet.album_peak.or(audio.rg_album_peak),
+                ..audio.clone()
+            });
+        }
+    }
+}
+
+/// Finds the scanned file a sheet means. Sheets often still name the WAV that
+/// was compressed later, so any audio file with the same stem will do.
+fn find_cue_audio(sheet: &Path, name: &str, tracks: &[TrackRecord]) -> Option<usize> {
+    let whole = |track: &TrackRecord| track.segment.is_none();
+    // Windows rips may contain a relative path with backslashes.
+    let name = name.replace(['\\', '/'], std::path::MAIN_SEPARATOR_STR);
+    let wanted = sheet.parent()?.join(name);
+    if let Some(index) = tracks
+        .iter()
+        .position(|track| track.path.as_os_str() == wanted.as_os_str() && whole(track))
+    {
+        return Some(index);
+    }
+    let same_stem = |stem: &Path| {
+        let stem = stem.file_stem()?.to_string_lossy().to_lowercase();
+        tracks.iter().position(|track| {
+            whole(track)
+                && track.path.parent() == wanted.parent()
+                && track
+                    .path
+                    .file_stem()
+                    .is_some_and(|other| other.to_string_lossy().to_lowercase() == stem)
+        })
+    };
+    same_stem(&wanted).or_else(|| same_stem(sheet))
 }
 
 fn compile_excludes(root: &Path, patterns: &[String], report: &mut ScanReport) -> GlobSet {
@@ -239,6 +343,7 @@ fn read_track(
         // The id is the path so playlist references survive a rescan.
         id: TrackId::new(format!("local:{}", path.to_string_lossy())),
         path: path.to_path_buf(),
+        segment: None,
         title: fallback_title,
         artist: None,
         album: None,
@@ -393,7 +498,7 @@ pub(crate) fn parse_year(value: &str) -> Option<u32> {
 ///
 /// Only the numeric value is kept; the optional `dB` suffix is ignored
 /// case-insensitively, and non-finite values are rejected.
-fn parse_replay_gain(value: &str) -> Option<f32> {
+pub(crate) fn parse_replay_gain(value: &str) -> Option<f32> {
     let value = value.trim();
     let value = if value.to_ascii_lowercase().ends_with("db") {
         value[..value.len() - 2].trim_end()

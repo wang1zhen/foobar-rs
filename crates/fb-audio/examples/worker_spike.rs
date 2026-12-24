@@ -6,7 +6,7 @@
 
 use std::{path::PathBuf, process::ExitCode, sync::mpsc::TryRecvError, thread, time::Duration};
 
-use fb_audio::worker::{AudioCommand, AudioEvent, AudioHandle, PlaybackToken};
+use fb_audio::worker::{AudioCommand, AudioEvent, AudioHandle, FileTrack, Level, PlaybackToken};
 
 fn main() -> ExitCode {
     let Some(path) = std::env::args_os().nth(1).map(PathBuf::from) else {
@@ -14,7 +14,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    let handle = match AudioHandle::spawn() {
+    let handle = match AudioHandle::spawn(None) {
         Ok(handle) => handle,
         Err(err) => {
             eprintln!("{err}");
@@ -34,7 +34,12 @@ fn main() -> ExitCode {
                 live: true,
             }
         }
-        _ => AudioCommand::Play { token, path },
+        _ => AudioCommand::Play(FileTrack {
+            token,
+            path,
+            segment: None,
+            level: Level::default(),
+        }),
     };
     if let Err(err) = handle.send(command) {
         eprintln!("{err}");

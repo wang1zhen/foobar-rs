@@ -14,8 +14,8 @@ pub mod tokens;
 pub use columns::{ColumnField, PlacedColumn};
 pub use gpui_view::{GpuiView, PreferencesChanged, ViewAction};
 pub use model::{
-    AlbumItem, AutoPlaylistItem, CoverImage, LibraryFolder, PlaybackStatus, PlaybackView,
-    PlaylistItem, PluginCommandItem, PluginImporterItem, PluginItem, PluginPanelItem,
+    AlbumItem, AutoPlaylistItem, CoverImage, LibraryFolder, OutputDeviceItem, PlaybackStatus,
+    PlaybackView, PlaylistItem, PluginCommandItem, PluginImporterItem, PluginItem, PluginPanelItem,
     PluginSourceItem, PluginSourceResultItem, PluginSourceTrackItem, RadioStationItem,
     RemoteAlbumItem, RemoteTrackItem, RemoteView, RepeatView, SourceItem, SourceKind, TagEditItem,
     TrackItem, UiAction, UiModel, UpNextItem,

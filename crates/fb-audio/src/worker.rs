@@ -1,34 +1,34 @@
 //! Dedicated audio thread: commands in, events out, no rodio types in the API.
 //!
-//! The handle keeps only channels and an atomic position, so the UI/core never
-//! owns a [`rodio::Player`]. Commands are processed at most every
-//! [`POLL_INTERVAL`]; [`AudioHandle::position`] is refreshed on the same tick.
+//! The thread owns the output device and turns commands into changes of the
+//! shared deck. Commands are processed as they arrive; deck events, device
+//! errors and reconnects are checked at least every [`POLL_INTERVAL`].
 
 use std::{
-    fs::File,
-    io::BufReader,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
         mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-use fb_core::Transfer;
-use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
+use fb_core::{Segment, Transfer};
+use rodio::{
+    CpalErrorKind, Device, DeviceSinkBuilder, DeviceTrait, MixerDeviceSink,
+    cpal::{self, traits::HostTrait},
+};
 
 use crate::{
     AudioError,
-    eq::{EqSettings, EqSource},
-    growing::GrowingFile,
-    stream::HttpStream,
+    deck::{Deck, DeckEvent, DeckSource, SharedDeck, Voice, lock},
+    eq::EqSettings,
+    reader::{Format, Input},
 };
 
-/// How often the worker drains commands and refreshes the reported position.
-pub const POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// How often the worker checks for events while no command arrives.
+pub const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Waits before each attempt to reopen an interrupted live stream.
 const RECONNECT_DELAYS: [Duration; 5] = [
@@ -40,21 +40,46 @@ const RECONNECT_DELAYS: [Duration; 5] = [
 ];
 /// A connection that lasted this long resets the attempt counter.
 const STABLE_CONNECTION: Duration = Duration::from_secs(30);
-/// rodio keeps reporting the previous source's position until the output device
-/// has pulled from the new one.
-const POSITION_SETTLE: Duration = Duration::from_millis(100);
+/// Pause between attempts to open an output device after losing it.
+const DEVICE_RETRY: Duration = Duration::from_secs(2);
 
 /// Identifies one playback. Events carry the token of the playback they belong
 /// to, so stale events from an earlier track can be ignored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PlaybackToken(pub u64);
 
+/// Per-track loudness adjustment on top of the user's volume.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Level {
+    pub gain: f32,
+    /// Upper bound of volume times gain, to keep the track's peak unclipped.
+    pub ceiling: f32,
+}
+
+impl Default for Level {
+    fn default() -> Self {
+        Self {
+            gain: 1.0,
+            ceiling: 1.0,
+        }
+    }
+}
+
+/// A local file, or part of one, to play.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileTrack {
+    pub token: PlaybackToken,
+    pub path: PathBuf,
+    pub segment: Option<Segment>,
+    pub level: Level,
+}
+
 #[derive(Debug)]
 pub enum AudioCommand {
-    Play {
-        token: PlaybackToken,
-        path: PathBuf,
-    },
+    Play(FileTrack),
+    /// Track that follows the current one without a gap; replaces an earlier
+    /// choice. [`AudioEvent::Advanced`] reports the change-over.
+    SetNext(Option<FileTrack>),
     /// A live stream is reopened after an interruption instead of ending.
     PlayStream {
         token: PlaybackToken,
@@ -62,7 +87,7 @@ pub enum AudioCommand {
         live: bool,
     },
     /// Plays `part` while `transfer` is still writing it. Once the transfer is
-    /// complete the finished file `path` is used for seeking and EQ changes.
+    /// complete the finished file `path` is used for seeking.
     PlayGrowing {
         token: PlaybackToken,
         part: PathBuf,
@@ -74,13 +99,21 @@ pub enum AudioCommand {
     Stop,
     Seek(Duration),
     SetVolume(f32),
+    SetLevel(PlaybackToken, Level),
     SetEq(EqSettings),
+    /// Output device id from [`output_devices`]; `None` follows the default.
+    SetDevice(Option<String>),
     Shutdown,
 }
 
 #[derive(Debug)]
 pub enum AudioEvent {
     Started {
+        token: PlaybackToken,
+        duration: Option<Duration>,
+    },
+    /// The track queued with [`AudioCommand::SetNext`] took over.
+    Advanced {
         token: PlaybackToken,
         duration: Option<Duration>,
     },
@@ -98,38 +131,84 @@ pub enum AudioEvent {
         token: PlaybackToken,
         message: String,
     },
+    /// The output device changed other than as requested.
+    Device(DeviceEvent),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceEvent {
+    /// The chosen device is unavailable; the default one is in use.
+    Fallback,
+    /// No device is available. Playback waits and continues when one is.
+    Lost(String),
+    /// Playing again after [`DeviceEvent::Lost`].
+    Restored,
+}
+
+/// An output device the user can choose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputDevice {
+    pub id: String,
+    pub name: String,
+}
+
+/// Lists output devices. Probing hardware can take a moment: keep it off the
+/// UI thread.
+pub fn output_devices() -> Result<Vec<OutputDevice>, AudioError> {
+    let devices = cpal::default_host()
+        .output_devices()
+        .map_err(|err| AudioError::OutputUnavailable(err.to_string()))?;
+    Ok(devices
+        .filter_map(|device| {
+            let id = device.id().ok()?.to_string();
+            let name = device
+                .description()
+                .map_or_else(|_| id.clone(), |description| description.name().to_owned());
+            Some(OutputDevice { id, name })
+        })
+        .collect())
 }
 
 /// Control surface for the audio thread. Dropping it stops the thread.
 pub struct AudioHandle {
     tx: Sender<AudioCommand>,
     rx: Receiver<AudioEvent>,
-    position: Arc<AtomicU64>,
+    deck: SharedDeck,
     thread: Option<JoinHandle<()>>,
 }
 
 impl AudioHandle {
-    /// Opens the default output device on a dedicated thread.
+    /// Opens the output device with id `device`, or the default one, on a
+    /// dedicated thread.
     ///
     /// Returns [`AudioError::OutputUnavailable`] (not a panic) when no usable
     /// device exists, e.g. on a headless machine.
-    pub fn spawn() -> Result<Self, AudioError> {
+    pub fn spawn(device: Option<String>) -> Result<Self, AudioError> {
         let (tx, rx) = mpsc::channel();
         let (events_tx, events_rx) = mpsc::channel();
-        let position = Arc::new(AtomicU64::new(0));
-        let thread_position = Arc::clone(&position);
+        let deck: SharedDeck = Arc::new(Mutex::new(Deck::new()));
+        let thread_deck = Arc::clone(&deck);
         let (ready_tx, ready_rx) = mpsc::channel();
 
         let thread = thread::Builder::new()
             .name("fb-audio-worker".into())
-            .spawn(move || run(rx, events_tx, thread_position, ready_tx))
+            .spawn(move || {
+                let mut worker = Worker::new(thread_deck, events_tx);
+                worker.device = device;
+                let opened = worker.open_output();
+                let failed = opened.is_err();
+                let _ = ready_tx.send(opened.map_err(AudioError::OutputUnavailable));
+                if !failed {
+                    worker.run(&rx);
+                }
+            })
             .map_err(|err| AudioError::Worker(err.to_string()))?;
 
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 tx,
                 rx: events_rx,
-                position,
+                deck,
                 thread: Some(thread),
             }),
             Ok(Err(err)) => Err(err),
@@ -149,9 +228,15 @@ impl AudioHandle {
         self.rx.try_recv()
     }
 
-    /// Position of the current track, refreshed by the worker.
-    pub fn position(&self) -> Duration {
-        Duration::from_micros(self.position.load(Ordering::Relaxed))
+    /// Position in the track `token`; `None` unless it is the current one.
+    pub fn position(&self, token: PlaybackToken) -> Option<Duration> {
+        lock(&self.deck).position(token)
+    }
+
+    /// The most recent [`crate::SCOPE_SAMPLES`] samples sent to the device,
+    /// mixed to mono, and their sample rate.
+    pub fn scope(&self) -> (Vec<f32>, u32) {
+        lock(&self.deck).scope()
     }
 
     pub fn is_finished(&self) -> bool {
@@ -161,15 +246,6 @@ impl AudioHandle {
     /// Sends [`AudioCommand::Shutdown`] and waits for the thread to exit.
     pub fn shutdown(mut self) -> Result<(), AudioError> {
         let _ = self.tx.send(AudioCommand::Shutdown);
-        self.join_inner()
-    }
-
-    /// Waits for the thread to exit without sending a command.
-    pub fn join(mut self) -> Result<(), AudioError> {
-        self.join_inner()
-    }
-
-    fn join_inner(&mut self) -> Result<(), AudioError> {
         if let Some(handle) = self.thread.take() {
             handle
                 .join()
@@ -179,47 +255,12 @@ impl AudioHandle {
     }
 }
 
-/// Token that may receive a natural-end event: only the current track, once.
-fn ended_token(current: Option<PlaybackToken>, finished: bool) -> Option<PlaybackToken> {
-    current.filter(|_| finished)
-}
-
-fn open_stream(url: &str) -> Result<Decoder<HttpStream>, String> {
-    let stream = HttpStream::open(url).map_err(|err| err.to_string())?;
-    Decoder::builder()
-        .with_data(stream)
-        .build()
-        .map_err(|err| format!("could not decode stream {url}: {err}"))
-}
-
-fn open_file(path: &PathBuf) -> Result<Decoder<BufReader<File>>, AudioError> {
-    let file = File::open(path).map_err(|source| AudioError::Open {
-        path: path.clone(),
-        source,
-    })?;
-    Decoder::try_from(file).map_err(|source| AudioError::Decode {
-        path: path.clone(),
-        source,
-    })
-}
-
-fn open_growing(part: &Path, transfer: Arc<Transfer>) -> Result<Decoder<GrowingFile>, AudioError> {
-    let file = GrowingFile::open(part, transfer).map_err(|source| AudioError::Open {
-        path: part.to_owned(),
-        source,
-    })?;
-    Decoder::builder()
-        .with_data(file)
-        .build()
-        .map_err(|source| AudioError::Decode {
-            path: part.to_owned(),
-            source,
-        })
-}
-
 /// What the current playback reads from.
-enum Input {
-    File(PathBuf),
+enum Media {
+    File {
+        path: PathBuf,
+        segment: Option<Segment>,
+    },
     Growing {
         path: PathBuf,
         transfer: Arc<Transfer>,
@@ -230,21 +271,11 @@ enum Input {
     },
 }
 
-impl Input {
-    /// Local file that can be reopened at any position.
-    fn reopenable(&self) -> Option<&PathBuf> {
-        match self {
-            Self::File(path) => Some(path),
-            Self::Growing { path, transfer } => transfer.is_complete().then_some(path),
-            Self::Stream { .. } => None,
-        }
-    }
-}
-
 struct Current {
     token: PlaybackToken,
-    input: Input,
-    started: Instant,
+    media: Media,
+    /// When a live stream last started playing.
+    started: Option<Instant>,
 }
 
 /// Pending attempt to reopen a live stream.
@@ -259,96 +290,174 @@ fn reconnect_delay(attempt: usize) -> Option<Duration> {
     RECONNECT_DELAYS.get(attempt.checked_sub(1)?).copied()
 }
 
+fn file_voice(track: &FileTrack) -> Voice {
+    let input = Input::File {
+        path: track.path.clone(),
+        segment: track.segment,
+    };
+    Voice::new(track.token, input, Duration::ZERO, track.level)
+}
+
+fn find_device(id: &str) -> Option<Device> {
+    cpal::default_host()
+        .output_devices()
+        .ok()?
+        .find(|device| device.id().is_ok_and(|found| found.to_string() == id))
+}
+
 struct Worker {
-    player: Player,
+    deck: SharedDeck,
     events: Sender<AudioEvent>,
-    position: Arc<AtomicU64>,
-    eq: EqSettings,
     paused: bool,
     current: Option<Current>,
+    next: Option<FileTrack>,
     reconnect: Option<Reconnect>,
     attempts: usize,
+    /// Chosen device id; `None` for the default.
+    device: Option<String>,
+    /// Owns the OS stream. `None` while no device is available.
+    sink: Option<MixerDeviceSink>,
+    /// Set by the stream of `sink` when it breaks.
+    broken: Receiver<String>,
+    retry_device: Option<Instant>,
 }
 
 impl Worker {
+    fn new(deck: SharedDeck, events: Sender<AudioEvent>) -> Self {
+        Self {
+            deck,
+            events,
+            paused: false,
+            current: None,
+            next: None,
+            reconnect: None,
+            attempts: 0,
+            device: None,
+            sink: None,
+            broken: mpsc::channel().1,
+            retry_device: None,
+        }
+    }
+
     fn send(&self, event: AudioEvent) {
         let _ = self.events.send(event);
     }
 
-    fn error(&self, token: PlaybackToken, message: impl ToString) {
-        self.send(AudioEvent::Error {
-            token,
-            message: message.to_string(),
+    /// Opens the chosen device, falling back to the default one.
+    fn open_output(&mut self) -> Result<(), String> {
+        // Some devices allow a single stream only, so close the old one first.
+        self.sink = None;
+        self.retry_device = None;
+        if let Some(id) = &self.device {
+            if let Some(device) = find_device(id)
+                && self.open_device(device).is_ok()
+            {
+                return Ok(());
+            }
+            self.send(AudioEvent::Device(DeviceEvent::Fallback));
+        }
+        let host = cpal::default_host();
+        let default = host
+            .default_output_device()
+            .ok_or_else(|| "no output device found".to_owned())
+            .and_then(|device| self.open_device(device));
+        let Err(message) = default else {
+            return Ok(());
+        };
+        for device in host.output_devices().into_iter().flatten() {
+            if self.open_device(device).is_ok() {
+                return Ok(());
+            }
+        }
+        Err(message)
+    }
+
+    fn open_device(&mut self, device: Device) -> Result<(), String> {
+        let (tx, broken) = mpsc::channel();
+        let mut sink = DeviceSinkBuilder::from_device(device)
+            .map_err(|err| err.to_string())?
+            .with_error_callback(move |err: rodio::CpalError| {
+                if matches!(
+                    err.kind(),
+                    CpalErrorKind::DeviceNotAvailable
+                        | CpalErrorKind::HostUnavailable
+                        | CpalErrorKind::StreamInvalidated
+                ) {
+                    let _ = tx.send(err.to_string());
+                }
+            })
+            .open_sink_or_fallback()
+            .map_err(|err| err.to_string())?;
+        sink.log_on_drop(false);
+        let (channels, rate) = (sink.config().channel_count(), sink.config().sample_rate());
+        lock(&self.deck).set_output(Format {
+            rate: rate.get(),
+            channels: usize::from(channels.get()),
         });
+        sink.mixer()
+            .add(DeckSource::new(Arc::clone(&self.deck), channels, rate));
+        self.sink = Some(sink);
+        self.broken = broken;
+        Ok(())
+    }
+
+    fn reopen_output(&mut self, was_lost: bool) {
+        match self.open_output() {
+            Ok(()) if was_lost => self.send(AudioEvent::Device(DeviceEvent::Restored)),
+            Ok(()) => {}
+            Err(message) => {
+                self.retry_device = Some(Instant::now() + DEVICE_RETRY);
+                if !was_lost {
+                    self.send(AudioEvent::Device(DeviceEvent::Lost(message)));
+                }
+            }
+        }
+    }
+
+    fn poll_output(&mut self) {
+        if self.broken.try_recv().is_ok() {
+            self.reopen_output(false);
+        } else if self.retry_device.is_some_and(|at| Instant::now() >= at) {
+            self.reopen_output(true);
+        }
     }
 
     /// Drops whatever is playing without reporting it.
     fn reset(&mut self) {
-        self.player.stop();
-        self.player.clear();
+        lock(&self.deck).stop();
         self.current = None;
+        self.next = None;
         self.reconnect = None;
         self.attempts = 0;
         self.paused = false;
-        self.position.store(0, Ordering::Relaxed);
     }
 
-    fn start<S>(&mut self, token: PlaybackToken, input: Input, source: S)
-    where
-        S: Source<Item = f32> + Send + 'static,
-    {
-        let duration = source.total_duration();
-        self.player.append(EqSource::new(source, self.eq));
-        if !self.paused {
-            self.player.play();
-        }
+    fn start(&mut self, token: PlaybackToken, media: Media, voice: Voice) {
+        let mut deck = lock(&self.deck);
+        deck.play(voice);
+        deck.set_paused(self.paused);
+        drop(deck);
         self.current = Some(Current {
             token,
-            input,
-            started: Instant::now(),
+            media,
+            started: None,
         });
-        self.send(AudioEvent::Started { token, duration });
-    }
-
-    fn play_file(&mut self, token: PlaybackToken, path: PathBuf) {
-        self.reset();
-        match open_file(&path) {
-            Ok(decoder) => self.start(token, Input::File(path), decoder),
-            Err(err) => self.error(token, err),
-        }
-    }
-
-    fn play_growing(
-        &mut self,
-        token: PlaybackToken,
-        part: &Path,
-        path: PathBuf,
-        transfer: Arc<Transfer>,
-    ) {
-        self.reset();
-        match open_growing(part, Arc::clone(&transfer)) {
-            Ok(decoder) => self.start(token, Input::Growing { path, transfer }, decoder),
-            Err(err) => self.error(token, err),
-        }
     }
 
     fn play_stream(&mut self, token: PlaybackToken, url: String, live: bool) {
-        match open_stream(&url) {
-            Ok(decoder) => self.start(token, Input::Stream { url, live }, decoder),
-            // Only an interruption is retried; a bad address fails right away.
-            Err(_) if live && self.attempts > 0 => self.schedule_reconnect(token, url),
-            Err(message) => {
-                self.reset();
-                self.error(token, message);
-            }
-        }
+        let input = Input::Stream { url: url.clone() };
+        let voice = Voice::new(token, input, Duration::ZERO, Level::default());
+        self.start(token, Media::Stream { url, live }, voice);
     }
 
     fn schedule_reconnect(&mut self, token: PlaybackToken, url: String) {
         self.attempts += 1;
         let Some(delay) = reconnect_delay(self.attempts) else {
             self.reset();
-            self.error(token, format!("stream {url} was interrupted"));
+            self.send(AudioEvent::Error {
+                token,
+                message: format!("stream {url} was interrupted"),
+            });
             return;
         };
         self.reconnect = Some(Reconnect {
@@ -374,100 +483,100 @@ impl Worker {
     }
 
     fn seek(&mut self, target: Duration) {
-        let Some(current) = &self.current else {
+        let Some(current) = &mut self.current else {
             return;
         };
         // The decoder of a growing file cannot seek; the finished file can.
-        if matches!(current.input, Input::Growing { .. }) && current.input.reopenable().is_some() {
-            self.rebuild(target);
-            return;
+        if let Media::Growing { path, transfer } = &current.media
+            && transfer.is_complete()
+        {
+            current.media = Media::File {
+                path: path.clone(),
+                segment: None,
+            };
         }
-        if let Err(source) = self.player.try_seek(target) {
-            self.error(
-                current.token,
-                AudioError::Seek {
-                    position: target,
-                    source,
-                },
-            );
+        let Media::File { path, segment } = &current.media else {
+            return;
+        };
+        let input = Input::File {
+            path: path.clone(),
+            segment: *segment,
+        };
+        let level = lock(&self.deck).level();
+        let voice = Voice::new(current.token, input, target, level);
+        lock(&self.deck).replace_current(voice);
+    }
+
+    fn poll_deck(&mut self) {
+        let events = lock(&self.deck).take_events();
+        for event in events {
+            self.handle_deck_event(event);
         }
     }
 
-    /// Reopens the current local file at `resume_at`, e.g. to apply a new EQ.
-    /// Streams and unfinished downloads keep playing unchanged.
-    fn rebuild(&mut self, resume_at: Duration) {
-        let Some((token, path)) = self
+    fn handle_deck_event(&mut self, event: DeckEvent) {
+        if let DeckEvent::Advanced { token, duration } = event {
+            if let Some(next) = self.next.take_if(|next| next.token == token) {
+                self.current = Some(Current {
+                    token,
+                    media: Media::File {
+                        path: next.path,
+                        segment: next.segment,
+                    },
+                    started: None,
+                });
+                self.send(AudioEvent::Advanced { token, duration });
+            }
+            return;
+        }
+        let (DeckEvent::Started { token, .. }
+        | DeckEvent::Advanced { token, .. }
+        | DeckEvent::Ended { token }
+        | DeckEvent::Failed { token, .. }) = &event;
+        let Some(current) = self
             .current
-            .as_ref()
-            .and_then(|current| Some((current.token, current.input.reopenable()?.clone())))
+            .as_mut()
+            .filter(|current| current.token == *token)
         else {
             return;
         };
-        let paused = self.paused;
-        self.reset();
-        self.paused = paused;
-        let decoder = match open_file(&path) {
-            Ok(opened) => opened,
-            Err(err) => {
-                self.paused = false;
-                self.error(token, err);
-                return;
+        let live = match &current.media {
+            Media::Stream { url, live: true } => Some(url.clone()),
+            _ => None,
+        };
+        match event {
+            DeckEvent::Started { token, duration } => {
+                current.started = Some(Instant::now());
+                self.send(AudioEvent::Started { token, duration });
             }
-        };
-        self.player.append(EqSource::new(decoder, self.eq));
-        if let Err(source) = self.player.try_seek(resume_at) {
-            self.error(
-                token,
-                AudioError::Seek {
-                    position: resume_at,
-                    source,
-                },
-            );
-        }
-        if paused {
-            self.player.pause();
-        } else {
-            self.player.play();
-        }
-        self.current = Some(Current {
-            token,
-            input: Input::File(path),
-            started: Instant::now(),
-        });
-        self.position
-            .store(resume_at.as_micros() as u64, Ordering::Relaxed);
-    }
-
-    fn poll_end(&mut self) {
-        let settled = |current: &Current| current.started.elapsed() >= POSITION_SETTLE;
-        if self.current.as_ref().is_some_and(settled) {
-            let position = self.player.get_pos();
-            self.position
-                .store(position.as_micros() as u64, Ordering::Relaxed);
-        }
-        // The end is when the player has drained, never a comparison with the
-        // position: that would be stale right after a track change, and tagged
-        // durations can be wrong.
-        let Some(token) = ended_token(
-            self.current.as_ref().map(|current| current.token),
-            self.player.empty(),
-        ) else {
-            return;
-        };
-        let Some(current) = self.current.take() else {
-            return;
-        };
-        match current.input {
-            Input::Stream { url, live: true } => {
-                if current.started.elapsed() >= STABLE_CONNECTION {
-                    self.attempts = 0;
+            DeckEvent::Ended { token } => {
+                let stable = current
+                    .started
+                    .is_some_and(|started| started.elapsed() >= STABLE_CONNECTION);
+                self.current = None;
+                if let Some(url) = live {
+                    if stable {
+                        self.attempts = 0;
+                    }
+                    self.schedule_reconnect(token, url);
+                } else {
+                    self.reset();
+                    self.send(AudioEvent::Ended { token });
                 }
-                self.schedule_reconnect(token, url);
             }
-            _ => {
-                self.paused = false;
-                self.send(AudioEvent::Ended { token });
+            DeckEvent::Failed { token, message } => {
+                self.current = None;
+                match live {
+                    // Only an interruption is retried; a bad address fails
+                    // right away.
+                    Some(url) if self.attempts > 0 => self.schedule_reconnect(token, url),
+                    _ => {
+                        self.reset();
+                        self.send(AudioEvent::Error { token, message });
+                    }
+                }
             }
+            DeckEvent::Advanced { .. } => {}
         }
     }
 
@@ -475,7 +584,23 @@ impl Worker {
     fn handle(&mut self, command: AudioCommand) -> bool {
         match command {
             AudioCommand::Shutdown => return false,
-            AudioCommand::Play { token, path } => self.play_file(token, path),
+            AudioCommand::Play(track) => {
+                self.reset();
+                let voice = file_voice(&track);
+                let media = Media::File {
+                    path: track.path,
+                    segment: track.segment,
+                };
+                self.start(track.token, media, voice);
+            }
+            AudioCommand::SetNext(next) => {
+                // Meaningless once the track it should follow has ended.
+                if self.current.is_some() {
+                    let voice = next.as_ref().map(file_voice);
+                    lock(&self.deck).set_next(voice);
+                    self.next = next;
+                }
+            }
             AudioCommand::PlayStream { token, url, live } => {
                 self.reset();
                 self.play_stream(token, url, live);
@@ -485,71 +610,55 @@ impl Worker {
                 part,
                 path,
                 transfer,
-            } => self.play_growing(token, &part, path, transfer),
+            } => {
+                self.reset();
+                let input = Input::Growing {
+                    part,
+                    transfer: Arc::clone(&transfer),
+                };
+                let voice = Voice::new(token, input, Duration::ZERO, Level::default());
+                self.start(token, Media::Growing { path, transfer }, voice);
+            }
             AudioCommand::Pause => {
-                self.player.pause();
                 self.paused = true;
+                lock(&self.deck).set_paused(true);
             }
             AudioCommand::Resume => {
-                self.player.play();
                 self.paused = false;
+                lock(&self.deck).set_paused(false);
             }
             AudioCommand::Stop => self.reset(),
             AudioCommand::Seek(target) => self.seek(target),
-            AudioCommand::SetVolume(volume) => self.player.set_volume(volume),
-            AudioCommand::SetEq(settings) => {
-                self.eq = settings.clamp();
-                self.rebuild(self.player.get_pos());
+            AudioCommand::SetVolume(volume) => lock(&self.deck).set_volume(volume),
+            AudioCommand::SetLevel(token, level) => lock(&self.deck).set_level(token, level),
+            AudioCommand::SetEq(settings) => lock(&self.deck).set_eq(settings),
+            AudioCommand::SetDevice(device) => {
+                self.device = device;
+                let was_lost = self.sink.is_none();
+                self.reopen_output(was_lost);
             }
         }
         true
     }
-}
 
-fn run(
-    commands: Receiver<AudioCommand>,
-    events: Sender<AudioEvent>,
-    position: Arc<AtomicU64>,
-    ready: Sender<Result<(), AudioError>>,
-) {
-    let mut sink = match DeviceSinkBuilder::open_default_sink() {
-        Ok(sink) => sink,
-        Err(err) => {
-            let _ = ready.send(Err(AudioError::OutputUnavailable(err)));
-            return;
-        }
-    };
-    sink.log_on_drop(false);
-    let player = Player::connect_new(sink.mixer());
-    if ready.send(Ok(())).is_err() {
-        return;
-    }
-    let mut worker = Worker {
-        player,
-        events,
-        position,
-        eq: EqSettings::default(),
-        paused: false,
-        current: None,
-        reconnect: None,
-        attempts: 0,
-    };
-
-    loop {
-        match commands.recv_timeout(POLL_INTERVAL) {
-            Ok(command) => {
-                if !worker.handle(command) {
-                    break;
-                }
+    fn run(&mut self, commands: &Receiver<AudioCommand>) {
+        loop {
+            let command = match commands.recv_timeout(POLL_INTERVAL) {
+                Ok(command) => Some(command),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
+            // First, so that the command applies to the track that is playing.
+            self.poll_deck();
+            if let Some(command) = command
+                && !self.handle(command)
+            {
+                return;
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            self.poll_reconnect();
+            self.poll_output();
         }
-        worker.poll_reconnect();
-        worker.poll_end();
     }
-
-    worker.player.stop();
 }
 
 #[cfg(test)]
@@ -557,16 +666,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ended_token_matches_only_the_current_finished_track() {
-        let token = PlaybackToken(7);
-        assert_eq!(ended_token(None, true), None);
-        assert_eq!(ended_token(Some(token), false), None);
-        assert_eq!(ended_token(Some(token), true), Some(token));
-    }
-
-    #[test]
     fn spawn_reports_missing_device_instead_of_panicking() {
-        match AudioHandle::spawn() {
+        match AudioHandle::spawn(None) {
             Ok(handle) => handle.shutdown().expect("worker shuts down cleanly"),
             Err(err) => assert!(
                 matches!(err, AudioError::OutputUnavailable(_)),
@@ -575,23 +676,38 @@ mod tests {
         }
     }
 
-    /// Worker on a mixer that nobody plays; pulling `output` drives playback.
-    fn offline_worker() -> (Worker, Receiver<AudioEvent>, rodio::mixer::MixerSource) {
+    /// Worker without a device; pulling the source drives playback.
+    fn offline_worker() -> (Worker, Receiver<AudioEvent>, DeckSource) {
         use std::num::NonZero;
-        let (mixer, output) =
-            rodio::mixer::mixer(NonZero::new(1).unwrap(), NonZero::new(8_000).unwrap());
+        let deck: SharedDeck = Arc::new(Mutex::new(Deck::new()));
+        lock(&deck).set_output(Format {
+            rate: 8_000,
+            channels: 1,
+        });
+        let output = DeckSource::new(
+            Arc::clone(&deck),
+            NonZero::new(1).unwrap(),
+            NonZero::new(8_000).unwrap(),
+        );
         let (events, rx) = mpsc::channel();
-        let worker = Worker {
-            player: Player::connect_new(&mixer),
-            events,
-            position: Arc::default(),
-            eq: EqSettings::default(),
-            paused: false,
-            current: None,
-            reconnect: None,
-            attempts: 0,
-        };
-        (worker, rx, output)
+        (Worker::new(deck, events), rx, output)
+    }
+
+    /// Plays until the next event.
+    fn wait(
+        worker: &mut Worker,
+        events: &Receiver<AudioEvent>,
+        output: &mut DeckSource,
+    ) -> AudioEvent {
+        for _ in 0..2_000 {
+            worker.poll_deck();
+            if let Ok(event) = events.try_recv() {
+                return event;
+            }
+            let _ = output.by_ref().take(512).count();
+            thread::sleep(Duration::from_millis(1));
+        }
+        panic!("no event");
     }
 
     /// One second of 8 kHz mono PCM.
@@ -610,15 +726,23 @@ mod tests {
         wav
     }
 
+    fn file(token: u64, path: &std::path::Path) -> FileTrack {
+        FileTrack {
+            token: PlaybackToken(token),
+            path: path.to_owned(),
+            segment: None,
+            level: Level::default(),
+        }
+    }
+
     #[test]
-    fn growing_file_plays_early_and_is_reopenable_after_completion() {
-        let dir = std::env::temp_dir().join(format!("fb-worker-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (part, path) = (dir.join("a.part"), dir.join("a.wav"));
+    fn growing_file_plays_early_and_seeks_after_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let (part, path) = (dir.path().join("a.part"), dir.path().join("a.wav"));
         let wav = wav();
         std::fs::write(&part, &wav).unwrap();
         let transfer = Arc::new(Transfer::default());
-        transfer.advance(wav.len() as u64);
+        transfer.advance(wav.len() as u64 / 2);
 
         let (mut worker, events, mut output) = offline_worker();
         let token = PlaybackToken(1);
@@ -628,25 +752,82 @@ mod tests {
             path: path.clone(),
             transfer: Arc::clone(&transfer),
         });
-        assert!(matches!(events.try_recv(), Ok(AudioEvent::Started { .. })));
-        assert_eq!(output.by_ref().take(1_000).count(), 1_000);
-        // Changing the EQ must not interrupt an unfinished download.
-        worker.handle(AudioCommand::SetEq(EqSettings::default()));
-        assert!(matches!(
-            worker.current.as_ref().unwrap().input,
-            Input::Growing { .. }
-        ));
+        let event = wait(&mut worker, &events, &mut output);
+        assert!(matches!(event, AudioEvent::Started { .. }), "{event:?}");
+        let target = Duration::from_millis(700);
+        worker.handle(AudioCommand::Seek(target));
+        assert!(lock(&worker.deck).position(token).unwrap() < target);
 
+        transfer.advance(wav.len() as u64);
         std::fs::rename(&part, &path).unwrap();
         transfer.finish(true);
-        let current = worker.current.as_ref().unwrap();
-        assert_eq!(current.input.reopenable(), Some(&path));
-        std::fs::remove_dir_all(&dir).unwrap();
+        worker.handle(AudioCommand::Seek(target));
+        assert_eq!(lock(&worker.deck).position(token), Some(target));
+        let event = wait(&mut worker, &events, &mut output);
+        assert!(matches!(event, AudioEvent::Ended { .. }), "{event:?}");
+    }
+
+    #[test]
+    fn queued_track_advances_and_can_be_withdrawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        std::fs::write(&path, wav()).unwrap();
+        let (mut worker, events, mut output) = offline_worker();
+        worker.handle(AudioCommand::Play(file(1, &path)));
+        worker.handle(AudioCommand::SetNext(Some(file(2, &path))));
+        worker.handle(AudioCommand::SetNext(Some(file(3, &path))));
+        let mut next = || wait(&mut worker, &events, &mut output);
+        assert!(matches!(next(), AudioEvent::Started { .. }));
+        let event = next();
+        assert!(
+            matches!(
+                event,
+                AudioEvent::Advanced {
+                    token: PlaybackToken(3),
+                    duration: Some(_)
+                }
+            ),
+            "{event:?}"
+        );
+        worker.handle(AudioCommand::SetNext(Some(file(4, &path))));
+        worker.handle(AudioCommand::SetNext(None));
+        let event = wait(&mut worker, &events, &mut output);
+        assert!(
+            matches!(
+                event,
+                AudioEvent::Ended {
+                    token: PlaybackToken(3)
+                }
+            ),
+            "{event:?}"
+        );
+        // Too late to follow anything.
+        worker.handle(AudioCommand::SetNext(Some(file(5, &path))));
+        assert!(worker.next.is_none());
+    }
+
+    #[test]
+    fn a_paused_track_is_announced_but_does_not_advance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        std::fs::write(&path, wav()).unwrap();
+        let (mut worker, events, mut output) = offline_worker();
+        worker.handle(AudioCommand::Play(file(1, &path)));
+        worker.handle(AudioCommand::Pause);
+        assert!(matches!(
+            wait(&mut worker, &events, &mut output),
+            AudioEvent::Started { .. }
+        ));
+        assert!(output.by_ref().take(20_000).all(|sample| sample == 0.0));
+        assert_eq!(
+            lock(&worker.deck).position(PlaybackToken(1)),
+            Some(Duration::ZERO)
+        );
     }
 
     #[test]
     fn interrupted_live_stream_backs_off_then_gives_up() {
-        let (mut worker, events, _output) = offline_worker();
+        let (mut worker, events, mut output) = offline_worker();
         let token = PlaybackToken(3);
         // An address that never worked is not retried.
         worker.handle(AudioCommand::PlayStream {
@@ -654,21 +835,23 @@ mod tests {
             url: "http://127.0.0.1:1/live".into(),
             live: true,
         });
-        assert!(matches!(events.try_recv(), Ok(AudioEvent::Error { .. })));
+        let event = wait(&mut worker, &events, &mut output);
+        assert!(matches!(event, AudioEvent::Error { .. }), "{event:?}");
 
         worker.schedule_reconnect(token, "http://127.0.0.1:1/live".into());
         for expected in 1..=RECONNECT_DELAYS.len() {
-            match events.try_recv() {
-                Ok(AudioEvent::Reconnecting { attempt, .. }) => assert_eq!(attempt, expected),
+            match wait(&mut worker, &events, &mut output) {
+                AudioEvent::Reconnecting { attempt, .. } => assert_eq!(attempt, expected),
                 other => panic!("unexpected event: {other:?}"),
             }
             // Not due yet.
             worker.poll_reconnect();
-            assert!(events.try_recv().is_err());
+            assert!(worker.current.is_none());
             worker.reconnect.as_mut().unwrap().at = Instant::now();
             worker.poll_reconnect();
         }
-        assert!(matches!(events.try_recv(), Ok(AudioEvent::Error { .. })));
+        let event = wait(&mut worker, &events, &mut output);
+        assert!(matches!(event, AudioEvent::Error { .. }), "{event:?}");
         assert!(worker.reconnect.is_none());
     }
 
@@ -681,31 +864,36 @@ mod tests {
         assert_eq!(worker.attempts, 0);
     }
 
+    /// Formats without a built-in decoder. Needs `ffmpeg`, like the feature.
     #[test]
-    fn a_stale_position_does_not_end_the_next_track() {
-        let dir = std::env::temp_dir().join(format!("fb-stale-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("a.wav");
-        std::fs::write(&path, wav()).unwrap();
-        let (mut worker, events, mut output) = offline_worker();
-        worker.play_file(PlaybackToken(1), path.clone());
-        assert!(matches!(events.try_recv(), Ok(AudioEvent::Started { .. })));
-        // Play to the end; the player now reports about one second.
-        for _ in 0..10_000 {
-            output.next();
+    fn opus_and_wavpack_play_through_ffmpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a.wav");
+        std::fs::write(&source, wav()).unwrap();
+        for name in ["a.opus", "a.wv"] {
+            let path = dir.path().join(name);
+            let encoded = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .args([&source, &path])
+                .status();
+            if !encoded.is_ok_and(|status| status.success()) {
+                eprintln!("skipped {name}: ffmpeg cannot encode it here");
+                continue;
+            }
+            let (mut worker, events, mut output) = offline_worker();
+            worker.handle(AudioCommand::Play(file(1, &path)));
+            worker.handle(AudioCommand::SetNext(Some(file(2, &source))));
+            worker.handle(AudioCommand::Seek(Duration::from_millis(500)));
+            let event = wait(&mut worker, &events, &mut output);
+            assert!(
+                matches!(event, AudioEvent::Started { .. }),
+                "{name}: {event:?}"
+            );
+            let event = wait(&mut worker, &events, &mut output);
+            assert!(
+                matches!(event, AudioEvent::Advanced { .. }),
+                "{name}: {event:?}"
+            );
         }
-        worker.poll_end();
-        assert!(matches!(events.try_recv(), Ok(AudioEvent::Ended { .. })));
-
-        // Same length again: nothing has been pulled from it yet.
-        worker.player.append(open_file(&path).unwrap());
-        worker.current = Some(Current {
-            token: PlaybackToken(2),
-            input: Input::File(path),
-            started: Instant::now(),
-        });
-        worker.poll_end();
-        assert!(events.try_recv().is_err(), "must not end before playing");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

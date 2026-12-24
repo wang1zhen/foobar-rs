@@ -121,7 +121,7 @@ fn create_media_controls(
 #[cfg(target_os = "windows")]
 fn platform_hwnd(window: &Window) -> Option<*mut std::ffi::c_void> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match window.window_handle().ok()?.as_raw() {
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as *mut std::ffi::c_void),
         _ => None,
     }
@@ -239,6 +239,8 @@ impl Shell {
         self.app.poll_media();
         self.app.poll_hotkeys();
         self.run_credential_requests(cx);
+        self.app.poll_output_devices();
+        self.app.sync_next_track();
         self.app.update_position();
         self.push_model(cx);
         self.sync_tray();
@@ -446,6 +448,7 @@ mod tests {
 
     fn track(id: &str) -> TrackRecord {
         TrackRecord {
+            segment: None,
             id: TrackId::new(id),
             path: format!("/music/{id}.flac").into(),
             title: id.to_owned(),

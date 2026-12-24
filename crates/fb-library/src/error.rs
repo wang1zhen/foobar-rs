@@ -23,6 +23,8 @@ pub enum Error {
     EmptyName,
     #[error("track not found: {0}")]
     TrackNotFound(TrackId),
+    #[error("tags of a CUE sheet track cannot be edited: {0}")]
+    CueTrack(TrackId),
     #[error("no tag backup available for {0}")]
     BackupMissing(PathBuf),
     #[error("tag read failed: {0}")]

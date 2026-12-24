@@ -92,6 +92,13 @@ pub struct RadioStationItem {
     pub url: String,
 }
 
+/// 一个音频输出设备。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputDeviceItem {
+    pub id: String,
+    pub name: String,
+}
+
 /// 自动播放列表：查询由宿主解析并动态计算数量。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutoPlaylistItem {
@@ -376,6 +383,10 @@ pub struct UiModel {
     /// 显示用的首个路径，宿主会与 `library_folders` 同步。
     pub library_path: Option<String>,
     pub scanning: bool,
+    /// 可选的输出设备；[`UiAction::RefreshOutputDevices`] 之后填入。
+    pub output_devices: Vec<OutputDeviceItem>,
+    /// 选定的输出设备，可能当前未连接；`None` 跟随系统默认。
+    pub output_device: Option<OutputDeviceItem>,
     /// 宿主给的状态说明，例如“上次扫描 12 分钟前”。
     pub status: Option<String>,
 }
@@ -498,6 +509,8 @@ impl UiModel {
             }],
             library_path: Some("~/Music".to_owned()),
             scanning: false,
+            output_devices: Vec::new(),
+            output_device: None,
             status: Some("示例数据：上次扫描 12 分钟前".to_owned()),
         }
     }
@@ -543,6 +556,10 @@ pub enum UiAction {
     /// 关 → 全部循环 → 单曲循环 → 关。
     CycleRepeat,
     ToggleShuffle,
+    /// 重新列出输出设备。
+    RefreshOutputDevices,
+    /// 选择输出设备 id；`None` 跟随系统默认。
+    SetOutputDevice(Option<String>),
     CreatePlaylist,
     SelectPlaylist(i64),
     AddTrackToPlaylist {

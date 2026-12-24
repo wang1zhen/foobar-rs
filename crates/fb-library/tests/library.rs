@@ -42,6 +42,7 @@ fn record(path: PathBuf, title: &str, artist: Option<&str>, album: Option<&str>)
     TrackRecord {
         id: TrackId::new(format!("local:{}", path.display())),
         path,
+        segment: None,
         title: title.to_owned(),
         artist: artist.map(str::to_owned),
         album: album.map(str::to_owned),
@@ -606,7 +607,7 @@ fn migrates_v1_database_to_current_schema() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     let covers: i64 = connection
         .query_row("SELECT COUNT(*) FROM covers", [], |row| row.get(0))
         .unwrap();
@@ -768,7 +769,7 @@ fn migrates_v2_database_to_current_schema_preserving_data() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
 }
 
 #[test]
@@ -984,7 +985,7 @@ fn migrates_v3_database_to_v4_preserving_data() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
 }
 
 #[test]
@@ -1255,4 +1256,75 @@ fn nested_roots_keep_each_track_once_in_either_order() {
         library.prune_folders(std::slice::from_ref(&outer)).unwrap();
         assert_eq!(library.snapshot().unwrap().tracks.len(), 2);
     }
+}
+
+#[test]
+fn cue_sheet_splits_a_file_and_survives_rescans() {
+    let dir = tempfile::tempdir().unwrap();
+    let music = dir.path().join("music");
+    write_wav(&music.join("album.wav"), 10);
+    write_wav(&music.join("single.wav"), 1);
+    // Names the original, which has since been replaced by another format.
+    fs::write(
+        music.join("Album.cue"),
+        "PERFORMER \"Band\"\nTITLE \"Live\"\nFILE \"album.ape\" WAVE\n\
+         TRACK 01 AUDIO\nTITLE \"One\"\nINDEX 01 00:00:00\n\
+         TRACK 02 AUDIO\nTITLE \"Two\"\nINDEX 01 00:04:00\n",
+    )
+    .unwrap();
+    // One track per file: the files are indexed as they are.
+    fs::write(
+        music.join("single.cue"),
+        "FILE \"single.wav\" WAVE\nTRACK 01 AUDIO\nTITLE \"X\"\nINDEX 01 00:00:00\n",
+    )
+    .unwrap();
+
+    let mut library = Library::open(dir.path().join("library.db")).unwrap();
+    let report = scan_dir(&music);
+    assert_eq!(report.errors, []);
+    library.replace_folder(&music, &report.tracks).unwrap();
+    let tracks = library.snapshot().unwrap().tracks;
+    assert_eq!(tracks, report.tracks);
+    let titles: Vec<_> = tracks.iter().map(|track| track.title.as_str()).collect();
+    assert_eq!(titles, ["One", "Two", "single"]);
+    let two = &tracks[1];
+    let segment = two.segment.unwrap();
+    assert_eq!(segment.start, Duration::from_secs(4));
+    assert_eq!(segment.end, None);
+    assert_eq!(two.duration, Some(Duration::from_secs(6)));
+    assert_eq!(tracks[0].duration, Some(Duration::from_secs(4)));
+    assert_eq!(two.album.as_deref(), Some("Live"));
+    assert_eq!(two.artist.as_deref(), Some("Band"));
+    assert!(matches!(
+        library.update_tags(&two.id, &TagEdit::default()),
+        Err(Error::CueTrack(_))
+    ));
+
+    // Rating and playlist entry stay with the track.
+    library.set_rating(&two.id, 4).unwrap();
+    let mix = library.create_playlist("Mix").unwrap();
+    library.add_to_playlist(mix, &two.id).unwrap();
+    library.add_to_playlist(mix, &tracks[2].id).unwrap();
+    let known = tracks
+        .iter()
+        .map(|track| (track.path.clone(), track.clone()))
+        .collect();
+    let again = scan_dir_incremental(&music, &ScanOptions::default(), &known);
+    library.replace_folder(&music, &again.tracks).unwrap();
+    assert_eq!(library.playlist_tracks(mix).unwrap()[0].rating, 4);
+
+    let m3u = dir.path().join("mix.m3u8");
+    assert_eq!(library.export_m3u(mix, &m3u).unwrap(), 2);
+    let imported = library.import_m3u(&m3u, "Again").unwrap();
+    assert_eq!((imported.imported, imported.skipped), (2, 0));
+    assert_eq!(
+        library.playlist_tracks(imported.playlist_id).unwrap(),
+        library.playlist_tracks(mix).unwrap()
+    );
+    // A foreign playlist that only names the file means the whole album.
+    fs::write(&m3u, music.join("album.wav").display().to_string()).unwrap();
+    assert_eq!(library.import_m3u(&m3u, "File").unwrap().imported, 2);
+
+    fs::remove_file(music.join("Album.cue")).unwrap();
+    assert_eq!(scan_dir(&music).tracks.len(), 2);
 }

@@ -206,6 +206,18 @@ impl Queue {
         self.current_track()
     }
 
+    /// Track that [`Self::on_ended`] will select, for preloading. `None` when
+    /// playback stops, or when a new shuffled pass has yet to be drawn.
+    pub fn peek_after_end(&self) -> Option<&Track> {
+        if self.repeat == RepeatMode::One {
+            return self.current_track();
+        }
+        if self.repeat == RepeatMode::All && self.tracks.len() == 1 {
+            return self.current_track();
+        }
+        self.upcoming(1).first().copied()
+    }
+
     fn advance(&mut self, auto: bool) -> Option<usize> {
         if self.tracks.is_empty() {
             self.current = None;
@@ -435,6 +447,7 @@ mod tests {
         Track {
             id: TrackId::new(id),
             location: MediaLocation::Local {
+                segment: None,
                 path: format!("/music/{id}.flac").into(),
             },
             title: id.to_owned(),
@@ -728,6 +741,29 @@ mod tests {
             PlaybackStatus::Playing,
             "snapshot is a copy"
         );
+    }
+
+    #[test]
+    fn peek_matches_what_the_end_of_a_track_selects() {
+        for repeat in [RepeatMode::Off, RepeatMode::All, RepeatMode::One] {
+            for shuffle in [false, true] {
+                for len in 1..4 {
+                    let mut queue = queue(len);
+                    queue.set_repeat(repeat);
+                    queue.set_shuffle(shuffle);
+                    for _ in 0..6 {
+                        let peeked = queue.peek_after_end().cloned();
+                        let wraps = queue.upcoming(1).is_empty();
+                        let next = queue.on_ended().cloned();
+                        if peeked.is_some() {
+                            assert_eq!(peeked, next);
+                        } else {
+                            assert!(next.is_none() || (shuffle && wraps));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

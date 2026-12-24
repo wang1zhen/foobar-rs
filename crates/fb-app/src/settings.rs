@@ -9,7 +9,7 @@ use std::{
 };
 
 use fb_core::RepeatMode;
-use fb_ui::{LibraryFolder, RadioStationItem, UiPreferences};
+use fb_ui::{LibraryFolder, OutputDeviceItem, RadioStationItem, UiPreferences};
 use serde::{Deserialize, Serialize};
 
 /// 用户可见的持久化设置。
@@ -36,6 +36,9 @@ pub struct Settings {
     /// 凭据已存入系统钥匙串的服务器；启动时自动连接。
     #[serde(default)]
     pub remote_server: Option<String>,
+    /// 选定的输出设备；`None` 跟随系统默认。
+    #[serde(default)]
+    pub output_device: Option<OutputDeviceItem>,
     /// 界面偏好：主题、分栏宽度、布局预设（不含任何凭据）。
     pub ui: UiPreferences,
 }
@@ -52,6 +55,7 @@ impl Default for Settings {
             repeat: RepeatMode::Off,
             shuffle: false,
             remote_server: None,
+            output_device: None,
             ui: UiPreferences::default(),
         }
     }

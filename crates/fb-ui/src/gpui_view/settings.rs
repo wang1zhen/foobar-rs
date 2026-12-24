@@ -1074,7 +1074,7 @@ pub(crate) fn settings_toggle(
 pub(crate) fn settings_chip(
     id: impl Into<gpui::ElementId>,
     debug: impl Into<SharedString>,
-    label: &'static str,
+    label: impl Into<SharedString>,
     selected: bool,
     focus: &FocusHandle,
     bounds: &FocusBounds,
@@ -1083,13 +1083,14 @@ pub(crate) fn settings_chip(
     on_click: impl Fn(&mut GpuiView, &mut Context<GpuiView>) + 'static,
 ) -> impl IntoElement {
     let debug = debug.into();
+    let label: SharedString = label.into();
     div()
         .on_children_prepainted(record_children_bounds(bounds, focus))
         .id(id)
         .debug_selector(move || debug.to_string())
         .track_focus(focus)
         .role(Role::RadioButton)
-        .aria_label(label)
+        .aria_label(label.clone())
         .aria_selected(selected)
         .h(px(30.))
         .px(px(SPACE_M))

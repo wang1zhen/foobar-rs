@@ -339,6 +339,7 @@ mod tests {
         TrackRecord {
             id: TrackId::new("local:/music/Foo.flac"),
             path: PathBuf::from("/music/Foo.flac"),
+            segment: None,
             title: "Foo Song".into(),
             artist: Some("Foo Bar".into()),
             album: Some("Foo Album".into()),

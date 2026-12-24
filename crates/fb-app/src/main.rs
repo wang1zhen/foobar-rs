@@ -26,10 +26,13 @@ use std::{
 
 use credentials::{CredentialRequest, Login};
 use fb_audio::EqSettings;
-use fb_audio::worker::{AudioCommand, AudioEvent, AudioHandle, PlaybackToken};
+use fb_audio::worker::{
+    AudioCommand, AudioEvent, AudioHandle, DeviceEvent, FileTrack, Level, OutputDevice,
+    PlaybackToken,
+};
 use fb_core::{
     MediaLocation, PlaybackSnapshot, PlaybackState, PlaybackStatus as CoreStatus, RepeatMode,
-    Track, TrackId, Transfer,
+    Segment, Track, TrackId, Transfer,
 };
 use fb_library::{
     AlbumSummary, AutoPlaylist, Library, LibrarySnapshot, PlaylistSummary, ScanOptions, TagEdit,
@@ -40,8 +43,8 @@ use fb_remote::{
     RemoteOperation, ServerInfo, Song as RemoteSong,
 };
 use fb_ui::{
-    AutoPlaylistItem, CoverImage, LibraryFolder, PlaybackStatus as UiStatus, PlaybackView,
-    PlaylistItem, PluginCommandItem, PluginImporterItem, PluginItem, PluginPanelItem,
+    AutoPlaylistItem, CoverImage, LibraryFolder, OutputDeviceItem, PlaybackStatus as UiStatus,
+    PlaybackView, PlaylistItem, PluginCommandItem, PluginImporterItem, PluginItem, PluginPanelItem,
     PluginSourceItem, PluginSourceResultItem, PluginSourceTrackItem, RadioStationItem,
     RemoteAlbumItem, RemoteTrackItem, RemoteView, RepeatView, SourceItem, SourceKind, TagEditItem,
     TrackItem, UiAction, UiModel, UiPreferences, UpNextItem,
@@ -117,6 +120,12 @@ struct GrowingPlayback {
     transfer: Arc<Transfer>,
 }
 
+/// 排队等待无缝衔接的下一首。
+struct QueuedTrack {
+    id: String,
+    track: FileTrack,
+}
+
 /// 文件对话框选完之后要做的事。
 enum DialogPurpose {
     AddFolder,
@@ -160,6 +169,10 @@ struct App {
     audio: Option<AudioHandle>,
     audio_token: u64,
     expected_audio: Option<PlaybackToken>,
+    /// 已交给音频线程、紧接当前曲目播放的下一首。
+    queued: Option<QueuedTrack>,
+    output_devices: Vec<OutputDeviceItem>,
+    device_rx: Option<Receiver<Vec<OutputDevice>>>,
     remote: Option<RemoteHandle>,
     remote_view: RemoteView,
     remote_session: u64,
@@ -239,7 +252,7 @@ impl App {
             notes.push(format!("插件目录不可用：{err}"));
         }
         let plugins_dir_path = plugins_dir.clone();
-        let audio = match AudioHandle::spawn() {
+        let audio = match AudioHandle::spawn(output_device_id(&settings)) {
             Ok(handle) => Some(handle),
             Err(_) => {
                 // 没有声卡也照常启动，界面仍可浏览和整理媒体库。
@@ -267,6 +280,9 @@ impl App {
             audio,
             audio_token: 0,
             expected_audio: None,
+            queued: None,
+            output_devices: Vec::new(),
+            device_rx: None,
             remote,
             remote_view: RemoteView::default(),
             remote_session: 0,
@@ -325,6 +341,7 @@ impl App {
         self.sync_model();
         self.send_audio(AudioCommand::SetVolume(self.playback.volume()));
         self.send_eq();
+        self.refresh_output_devices();
 
         if self.snapshot.tracks.is_empty() && !self.settings.folders.is_empty() {
             self.start_scan_all();
@@ -382,9 +399,8 @@ impl App {
             self.model_generation = self.snapshot_generation;
         }
         let position = self
-            .audio
-            .as_ref()
-            .map_or_else(|| self.playback.position(), AudioHandle::position);
+            .audio_position()
+            .unwrap_or_else(|| self.playback.position());
         self.model.playback = playback_view(&self.playback, &self.snapshot.tracks, position);
         self.model.remote = self.remote_view.clone();
         self.model.plugin_source_results = self.plugin_source_results.clone();
@@ -396,6 +412,10 @@ impl App {
         self.model.library_folders = self.settings.folders.clone();
         self.model.library_path = primary_library_path(&self.settings.folders);
         self.model.scanning = self.scan_rx.is_some();
+        self.model.output_devices.clone_from(&self.output_devices);
+        self.model
+            .output_device
+            .clone_from(&self.settings.output_device);
         self.model.status = self.status.clone();
         rebuilt
     }
@@ -458,6 +478,8 @@ impl App {
             UiAction::ToggleShuffle => self.toggle_shuffle(),
             UiAction::Seek(fraction) => self.seek(fraction),
             UiAction::SetVolume(volume) => self.set_volume(volume),
+            UiAction::RefreshOutputDevices => self.refresh_output_devices(),
+            UiAction::SetOutputDevice(id) => self.set_output_device(id),
             UiAction::CreatePlaylist => self.create_playlist(),
             UiAction::SelectPlaylist(id) => self.select_playlist(id),
             UiAction::AddTrackToPlaylist { playlist, track } => {
@@ -560,7 +582,7 @@ impl App {
     fn commit_ui_preferences(&mut self, prefs: UiPreferences) -> bool {
         let change = self.accept_ui_preferences(prefs);
         if change.replaygain {
-            self.apply_effective_volume();
+            self.apply_levels();
         }
         if change.eq {
             self.send_eq();
@@ -1014,7 +1036,7 @@ impl App {
         if let Err(err) = self.persist_settings() {
             self.status = Some(format!("设置保存失败：{err}"));
         }
-        self.apply_effective_volume();
+        self.send_audio(AudioCommand::SetVolume(volume));
     }
 
     fn send_eq(&mut self) {
@@ -1022,25 +1044,101 @@ impl App {
         self.send_audio(AudioCommand::SetEq(eq));
     }
 
-    fn current_replaygain(&self) -> Option<ReplayGain> {
-        replaygain_for(
+    fn level_for(&self, id: &str) -> Level {
+        track_level(replaygain_for(
             &self.snapshot.tracks,
-            self.current_track_id(),
+            Some(id),
             self.settings.ui.replaygain,
-        )
+        ))
     }
 
-    /// UI 显示用户音量；实际输出按 ReplayGain 换算后只发给音频线程。
-    fn apply_effective_volume(&mut self) {
-        if self.playback.queue().current_track().is_none() {
+    /// ReplayGain 开关变化后，更新正在播放和已排队曲目的增益。
+    fn apply_levels(&mut self) {
+        let current = self
+            .expected_audio
+            .zip(self.current_track_id().map(str::to_owned));
+        let queued = self
+            .queued
+            .as_ref()
+            .map(|queued| (queued.track.token, queued.id.clone()));
+        for (token, id) in current.into_iter().chain(queued) {
+            let level = self.level_for(&id);
+            if let Some(queued) = self
+                .queued
+                .as_mut()
+                .filter(|next| next.track.token == token)
+            {
+                queued.track.level = level;
+            }
+            self.send_audio(AudioCommand::SetLevel(token, level));
+        }
+    }
+
+    /// 枚举设备要逐个探测硬件，放到后台线程。
+    fn refresh_output_devices(&mut self) {
+        if self.device_rx.is_some() {
             return;
         }
-        let volume = effective_volume(
-            self.settings.volume,
-            self.current_replaygain(),
-            self.settings.ui.replaygain,
-        );
-        self.send_audio(AudioCommand::SetVolume(volume));
+        let (tx, rx) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("fb-audio-devices".into())
+            .spawn(move || {
+                let _ = tx.send(fb_audio::worker::output_devices().unwrap_or_default());
+            });
+        if spawned.is_ok() {
+            self.device_rx = Some(rx);
+        }
+    }
+
+    fn poll_output_devices(&mut self) {
+        let Some(rx) = &self.device_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(devices) => {
+                self.output_devices = selectable_devices(devices);
+                self.device_rx = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.device_rx = None,
+        }
+    }
+
+    fn set_output_device(&mut self, id: Option<String>) {
+        let device = match &id {
+            None => None,
+            Some(id) => match self.output_devices.iter().find(|device| device.id == *id) {
+                Some(device) => Some(device.clone()),
+                None => {
+                    self.status = Some("输出设备已不存在，请刷新列表".into());
+                    return;
+                }
+            },
+        };
+        let name = device
+            .as_ref()
+            .map_or("系统默认", |device| device.name.as_str())
+            .to_owned();
+        self.settings.output_device = device;
+        self.status = Some(format!("输出设备：{name}"));
+        self.save_settings();
+        if self.audio.is_some() {
+            self.send_audio(AudioCommand::SetDevice(id));
+        } else {
+            self.open_audio();
+        }
+    }
+
+    /// 启动时没有设备、后来接上时重新打开。
+    fn open_audio(&mut self) {
+        match AudioHandle::spawn(output_device_id(&self.settings)) {
+            Ok(audio) => {
+                self.audio = Some(audio);
+                self.send_audio(AudioCommand::SetVolume(self.playback.volume()));
+                self.send_eq();
+            }
+            Err(err) => self.status = Some(format!("音频设备不可用：{err}")),
+        }
     }
 
     /// 标记 snapshot 已变化，并在后台线程解码缺失的封面，由
@@ -1143,9 +1241,9 @@ impl App {
         };
         let track_id = track.id.as_str().to_owned();
         match track.location {
-            MediaLocation::Local { path } => {
+            MediaLocation::Local { path, segment } => {
                 self.clear_download();
-                self.play_path(path);
+                self.play_file(path, segment);
             }
             MediaLocation::Remote { url } => {
                 if valid_http_url(&url) {
@@ -1159,19 +1257,123 @@ impl App {
     }
 
     fn play_path(&mut self, path: PathBuf) {
-        self.audio_token = self.audio_token.wrapping_add(1);
-        let token = PlaybackToken(self.audio_token);
-        self.expected_audio = Some(token);
-        self.apply_effective_volume();
-        self.send_audio(AudioCommand::Play { token, path });
+        self.play_file(path, None);
+    }
+
+    fn play_file(&mut self, path: PathBuf, segment: Option<Segment>) {
+        let token = self.expect_new_audio();
+        let level = self
+            .current_track_id()
+            .map_or_else(Level::default, |id| self.level_for(id));
+        self.send_audio(AudioCommand::Play(FileTrack {
+            token,
+            path,
+            segment,
+            level,
+        }));
     }
 
     fn play_stream(&mut self, url: String, live: bool) {
-        self.audio_token = self.audio_token.wrapping_add(1);
-        let token = PlaybackToken(self.audio_token);
-        self.expected_audio = Some(token);
-        self.apply_effective_volume();
+        let token = self.expect_new_audio();
         self.send_audio(AudioCommand::PlayStream { token, url, live });
+    }
+
+    fn next_token(&mut self) -> PlaybackToken {
+        self.audio_token = self.audio_token.wrapping_add(1);
+        PlaybackToken(self.audio_token)
+    }
+
+    /// 开始一次新的播放：旧音频事件和已排队的下一首全部作废。
+    fn expect_new_audio(&mut self) -> PlaybackToken {
+        let token = self.next_token();
+        self.expected_audio = Some(token);
+        self.queued = None;
+        token
+    }
+
+    fn audio_position(&self) -> Option<Duration> {
+        self.audio.as_ref()?.position(self.expected_audio?)
+    }
+
+    /// 当前曲目结束后要接着播放的本地文件。
+    fn next_file(&self) -> Option<(&str, &Path, Option<Segment>)> {
+        // 直播流不会“结束”；下载未完成时结束可能只是中断。
+        let streaming = self
+            .playback
+            .queue()
+            .current_track()
+            .is_none_or(|track| is_radio_location(&track.location));
+        let incomplete = self
+            .growing
+            .as_ref()
+            .is_some_and(|growing| !growing.transfer.is_complete());
+        if self.expected_audio.is_none() || streaming || incomplete {
+            return None;
+        }
+        let next = self.playback.queue().peek_after_end()?;
+        let id = next.id.as_str();
+        match &next.location {
+            MediaLocation::Local { path, segment } => Some((id, path, *segment)),
+            MediaLocation::Remote { .. } => Some((id, self.remote_cache.get(id)?.as_path(), None)),
+        }
+    }
+
+    /// 让音频线程预先打开下一首，曲目之间才能没有空隙。队列、循环或随机
+    /// 模式怎么变都不用通知这里：每个 tick 比较一次即可。
+    fn sync_next_track(&mut self) {
+        let next = self.next_file();
+        let unchanged = match (&next, &self.queued) {
+            (None, None) => true,
+            (Some((id, path, segment)), Some(queued)) => {
+                queued.id == *id && queued.track.path == *path && queued.track.segment == *segment
+            }
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
+        let next = next.map(|(id, path, segment)| (id.to_owned(), path.to_owned(), segment));
+        self.queued = next.map(|(id, path, segment)| {
+            let level = self.level_for(&id);
+            QueuedTrack {
+                track: FileTrack {
+                    token: self.next_token(),
+                    path,
+                    segment,
+                    level,
+                },
+                id,
+            }
+        });
+        let track = self.queued.as_ref().map(|queued| queued.track.clone());
+        self.send_audio(AudioCommand::SetNext(track));
+    }
+
+    /// 音频线程已经无缝切到排队的曲目，队列状态跟上。
+    fn track_advanced(&mut self, token: PlaybackToken) {
+        // 之后又有新的播放命令时，expected 的编号更大，这个事件已过期。
+        if self
+            .expected_audio
+            .is_none_or(|expected| token.0 <= expected.0)
+        {
+            return;
+        }
+        let queued = self.queued.take_if(|queued| queued.track.token == token);
+        self.clear_remote_now_playing();
+        self.clear_download();
+        self.growing = None;
+        if self.playback.on_ended().is_none() {
+            self.stop_audio();
+            self.status = Some("播放队列已结束".into());
+            return;
+        }
+        if queued.is_some_and(|queued| self.current_track_id() == Some(queued.id.as_str())) {
+            self.expected_audio = Some(token);
+            self.track_started();
+        } else {
+            // 切换的瞬间队列刚好变了：以队列为准。
+            self.play_current();
+        }
     }
 
     /// 预缓冲够了就开始边下边播；整首已完成时交给下载完成事件处理。
@@ -1194,16 +1396,13 @@ impl App {
         stream.state = StreamState::Playing;
         let (part, path) = (stream.part.clone(), stream.path.clone());
         let transfer = Arc::clone(&stream.transfer);
-        self.audio_token = self.audio_token.wrapping_add(1);
-        let token = PlaybackToken(self.audio_token);
-        self.expected_audio = Some(token);
+        let token = self.expect_new_audio();
         self.growing = Some(GrowingPlayback {
             token,
             id,
             transfer: Arc::clone(&transfer),
         });
         self.playback.resume();
-        self.apply_effective_volume();
         self.send_audio(AudioCommand::PlayGrowing {
             token,
             part,
@@ -1236,6 +1435,7 @@ impl App {
 
     fn invalidate_audio(&mut self) {
         self.expected_audio = None;
+        self.queued = None;
         self.audio_token = self.audio_token.wrapping_add(1);
     }
 
@@ -1428,41 +1628,35 @@ impl App {
     }
 
     fn handle_audio_event(&mut self, event: AudioEvent) {
+        match &event {
+            AudioEvent::Advanced { token, .. } => {
+                self.track_advanced(*token);
+                return;
+            }
+            AudioEvent::Device(event) => {
+                self.status = Some(match event {
+                    DeviceEvent::Fallback => "所选输出设备不可用，已改用系统默认".into(),
+                    DeviceEvent::Lost(message) => {
+                        format!("输出设备已断开，等待重新连接：{message}")
+                    }
+                    DeviceEvent::Restored => "输出设备已恢复".into(),
+                });
+                return;
+            }
+            _ => {}
+        }
         if !audio_event_matches(self.expected_audio, &event) {
             return;
         }
         match event {
-            AudioEvent::Started { .. } => {
-                if self.current_is_navidrome() {
-                    if let Some(id) = self.current_track_id().map(str::to_owned)
-                        && needs_now_playing(
-                            true,
-                            self.remote_now_playing.as_deref(),
-                            Some(id.as_str()),
-                        )
-                    {
-                        self.send_now_playing(&id);
-                    }
-                    self.status = Some(if self.playback.status() == CoreStatus::Playing {
-                        "正在播放（远程）".into()
-                    } else {
-                        "已暂停（远程）".into()
-                    });
-                } else if self.current_is_radio() {
-                    self.status = Some(if self.playback.status() == CoreStatus::Playing {
-                        "正在播放（电台）".into()
-                    } else {
-                        "已暂停（电台）".into()
-                    });
-                } else if self.playback.status() == CoreStatus::Playing {
-                    self.status = Some("正在播放".into());
-                }
-            }
+            AudioEvent::Advanced { .. } | AudioEvent::Device(_) => {}
+            AudioEvent::Started { .. } => self.track_started(),
             AudioEvent::Reconnecting { attempt, limit, .. } => {
                 self.status = Some(format!("电台连接中断，正在重连（{attempt}/{limit}）…"));
             }
             AudioEvent::Ended { token } => {
                 self.expected_audio = None;
+                self.queued = None;
                 // 下载失败会让读取提前结束；由远程错误事件停止并说明原因，不跳下一首。
                 if self
                     .growing
@@ -1491,9 +1685,32 @@ impl App {
         }
     }
 
+    fn track_started(&mut self) {
+        if self.current_is_navidrome() {
+            if let Some(id) = self.current_track_id().map(str::to_owned)
+                && needs_now_playing(true, self.remote_now_playing.as_deref(), Some(id.as_str()))
+            {
+                self.send_now_playing(&id);
+            }
+            self.status = Some(if self.playback.status() == CoreStatus::Playing {
+                "正在播放（远程）".into()
+            } else {
+                "已暂停（远程）".into()
+            });
+        } else if self.current_is_radio() {
+            self.status = Some(if self.playback.status() == CoreStatus::Playing {
+                "正在播放（电台）".into()
+            } else {
+                "已暂停（电台）".into()
+            });
+        } else if self.playback.status() == CoreStatus::Playing {
+            self.status = Some("正在播放".into());
+        }
+    }
+
     fn update_position(&mut self) {
         if self.playback.status() == CoreStatus::Playing
-            && let Some(position) = self.audio.as_ref().map(AudioHandle::position)
+            && let Some(position) = self.audio_position()
         {
             self.playback.seek(position);
         }
@@ -1822,9 +2039,9 @@ impl App {
 
     fn convert_folder_picked(&mut self, key: &str, out_dir: PathBuf) {
         let format = converter::ConvertFormat::parse(&self.settings.ui.convert_format);
-        let inputs: Vec<PathBuf> = album_tracks(&self.snapshot.tracks, key)
-            .iter()
-            .map(|track| track.path.clone())
+        let inputs: Vec<converter::ConvertInput> = album_tracks(&self.snapshot.tracks, key)
+            .into_iter()
+            .map(converter::ConvertInput::new)
             .collect();
         let count = inputs.len();
         let (tx, rx) = mpsc::channel();
@@ -2884,17 +3101,45 @@ struct ReplayGain {
     peak: Option<f32>,
 }
 
-/// 用户音量乘 ReplayGain。结果不超过 1，也不超过 `1/peak`，保证峰值不削波。
-fn effective_volume(user_volume: f32, gain: Option<ReplayGain>, enabled: bool) -> f32 {
-    let user = user_volume.clamp(0.0, 1.0);
-    let Some(gain) = gain.filter(|gain| enabled && !gain.gain_db.is_nan()) else {
-        return user;
+/// ReplayGain 换算成音频线程用的增益。音量乘增益不超过 1，也不超过
+/// `1/peak`，保证峰值不削波。
+fn track_level(gain: Option<ReplayGain>) -> Level {
+    let Some(gain) = gain.filter(|gain| !gain.gain_db.is_nan()) else {
+        return Level::default();
     };
-    let ceiling = gain
-        .peak
-        .filter(|peak| peak.is_finite() && *peak > 1.0)
-        .map_or(1.0, |peak| 1.0 / peak);
-    (user * 10f32.powf(gain.gain_db / 20.0)).clamp(0.0, ceiling)
+    Level {
+        gain: 10f32.powf(gain.gain_db / 20.0),
+        ceiling: gain
+            .peak
+            .filter(|peak| peak.is_finite() && *peak > 1.0)
+            .map_or(1.0, |peak| 1.0 / peak),
+    }
+}
+
+fn output_device_id(settings: &Settings) -> Option<String> {
+    settings
+        .output_device
+        .as_ref()
+        .map(|device| device.id.clone())
+}
+
+/// ALSA 会列出几十个插件和重复的声道变体，只留用户分得清的。
+fn selectable_devices(devices: Vec<OutputDevice>) -> Vec<OutputDeviceItem> {
+    const ALSA_NAMES: [&str; 3] = ["pipewire", "pulse", "jack"];
+    const ALSA_CARDS: [&str; 3] = ["sysdefault:", "hdmi:", "iec958:"];
+    devices
+        .into_iter()
+        .filter(|device| match device.id.strip_prefix("alsa:") {
+            Some(pcm) => {
+                ALSA_NAMES.contains(&pcm) || ALSA_CARDS.iter().any(|card| pcm.starts_with(card))
+            }
+            None => true,
+        })
+        .map(|device| OutputDeviceItem {
+            id: device.id,
+            name: device.name,
+        })
+        .collect()
 }
 
 fn replaygain_for(
@@ -3639,17 +3884,19 @@ fn needs_now_playing(
     current_remote && current_id.is_some_and(|id| now_playing != Some(id))
 }
 
-fn audio_event_token(event: &AudioEvent) -> PlaybackToken {
+fn audio_event_token(event: &AudioEvent) -> Option<PlaybackToken> {
     match event {
         AudioEvent::Started { token, .. }
         | AudioEvent::Ended { token }
         | AudioEvent::Reconnecting { token, .. }
-        | AudioEvent::Error { token, .. } => *token,
+        | AudioEvent::Advanced { token, .. }
+        | AudioEvent::Error { token, .. } => Some(*token),
+        AudioEvent::Device(_) => None,
     }
 }
 
 fn audio_event_matches(expected: Option<PlaybackToken>, event: &AudioEvent) -> bool {
-    expected == Some(audio_event_token(event))
+    expected.is_some() && expected == audio_event_token(event)
 }
 
 fn remote_event_session(event: &RemoteEvent) -> u64 {
@@ -3908,6 +4155,7 @@ fn core_track(record: &TrackRecord) -> Track {
         id: record.id.clone(),
         location: MediaLocation::Local {
             path: record.path.clone(),
+            segment: record.segment,
         },
         title: record.title.clone(),
         artist: record.artist.clone(),
@@ -3920,7 +4168,7 @@ fn core_track(record: &TrackRecord) -> Track {
 fn command_needs_audio(command: &AudioCommand) -> bool {
     matches!(
         command,
-        AudioCommand::Play { .. }
+        AudioCommand::Play(_)
             | AudioCommand::PlayStream { .. }
             | AudioCommand::PlayGrowing { .. }
             | AudioCommand::Pause
@@ -4203,6 +4451,7 @@ mod tests {
 
     fn record(id: &str, title: &str, artist: Option<&str>, album: Option<&str>) -> TrackRecord {
         TrackRecord {
+            segment: None,
             id: TrackId::new(id),
             path: format!("/music/{id}.flac").into(),
             title: title.to_owned(),
@@ -4501,6 +4750,7 @@ mod tests {
         Track {
             id: TrackId::new(id),
             location: MediaLocation::Local {
+                segment: None,
                 path: format!("/music/{id}.flac").into(),
             },
             title: "Core Title".into(),
@@ -4738,6 +4988,67 @@ mod tests {
         assert!(!dir.path().join("a.part").exists());
         assert!(!server.join("b.part").exists());
         assert!(server.join("c.flac").exists());
+    }
+
+    /// 正在播放三首本地曲目中的第一首（没有真实音频线程）。
+    fn app_playing_local_tracks() -> (tempfile::TempDir, App) {
+        let (temp, mut app) = test_app();
+        app.audio = None;
+        let records: Vec<_> = ["a", "b", "c"]
+            .map(|name| record(&format!("local:/music/{name}.flac"), name, None, None))
+            .into();
+        app.playback.set_tracks(queue_tracks_from(&records));
+        app.playback.play_index(0);
+        app.expect_new_audio();
+        (temp, app)
+    }
+
+    #[test]
+    fn next_track_is_queued_and_followed_when_audio_advances() {
+        let (_temp, mut app) = app_playing_local_tracks();
+        app.sync_next_track();
+        let queued = app.queued.as_ref().unwrap();
+        assert_eq!(queued.id, "local:/music/b.flac");
+        let token = queued.track.token;
+        app.sync_next_track();
+        assert_eq!(
+            app.queued.as_ref().unwrap().track.token,
+            token,
+            "没变就不重发"
+        );
+
+        app.handle_audio_event(AudioEvent::Advanced {
+            token,
+            duration: None,
+        });
+        assert_eq!(app.current_track_id(), Some("local:/music/b.flac"));
+        assert_eq!(app.expected_audio, Some(token));
+        assert_eq!(app.playback.status(), CoreStatus::Playing);
+        app.sync_next_track();
+        assert_eq!(app.queued.as_ref().unwrap().id, "local:/music/c.flac");
+
+        // 单曲循环改变了接下来的曲目。
+        app.playback.set_repeat(RepeatMode::One);
+        app.sync_next_track();
+        assert_eq!(app.queued.as_ref().unwrap().id, "local:/music/b.flac");
+        app.playback.set_repeat(RepeatMode::Off);
+        app.playback.play_index(2);
+        app.sync_next_track();
+        assert!(app.queued.is_none(), "最后一首后面没有曲目");
+    }
+
+    #[test]
+    fn a_stale_advance_does_not_move_the_queue() {
+        let (_temp, mut app) = app_playing_local_tracks();
+        app.sync_next_track();
+        let token = app.queued.as_ref().unwrap().track.token;
+        app.playback.play_index(2);
+        app.expect_new_audio();
+        app.handle_audio_event(AudioEvent::Advanced {
+            token,
+            duration: None,
+        });
+        assert_eq!(app.current_track_id(), Some("local:/music/c.flac"));
     }
 
     /// 已开始下载远程曲目 `s1`、尚未收到数据的宿主。
@@ -5192,6 +5503,7 @@ mod tests {
         let local_track = Track {
             id: TrackId::new("local:1"),
             location: MediaLocation::Local {
+                segment: None,
                 path: "/music/a.flac".into(),
             },
             title: "Song".into(),
@@ -5870,28 +6182,43 @@ mod tests {
     }
 
     #[test]
-    fn replaygain_peak_above_full_scale_limits_volume() {
-        let gain = |peak| {
-            Some(ReplayGain {
-                gain_db: 6.0,
-                peak: Some(peak),
-            })
-        };
-        assert_eq!(effective_volume(1.0, gain(1.25), true), 0.8);
-        assert_eq!(effective_volume(1.0, gain(0.5), true), 1.0);
-        assert_eq!(effective_volume(1.0, gain(f32::NAN), true), 1.0);
+    fn replaygain_becomes_a_level_that_never_clips() {
+        let level = |gain_db, peak| track_level(Some(ReplayGain { gain_db, peak }));
+        assert_eq!(track_level(None), Level::default());
+        assert_eq!(level(f32::NAN, None), Level::default());
+        assert_eq!(level(0.0, None), Level::default());
+        assert!((level(-6.0206, None).gain - 0.5).abs() < 0.001);
+        assert_eq!(level(6.0, Some(1.25)).ceiling, 0.8);
+        assert_eq!(level(6.0, Some(0.5)).ceiling, 1.0);
+        assert_eq!(level(6.0, Some(f32::NAN)).ceiling, 1.0);
     }
 
     #[test]
-    fn effective_volume_applies_gain_with_clamp() {
-        assert_eq!(effective_volume(0.5, None, true), 0.5);
-        assert_eq!(effective_volume(0.5, gain(0.0), true), 0.5);
-        assert!((effective_volume(1.0, gain(-6.0206), true) - 0.5).abs() < 0.001);
-        assert_eq!(effective_volume(0.8, gain(6.0), true), 1.0);
-        assert_eq!(effective_volume(0.8, gain(-1_000.0), true), 0.0);
-        assert_eq!(effective_volume(2.0, None, true), 1.0);
-        assert_eq!(effective_volume(0.5, gain(6.0), false), 0.5);
-        assert_eq!(effective_volume(0.5, gain(f32::NAN), true), 0.5);
+    fn device_list_hides_alsa_plugins_and_variants() {
+        let devices = [
+            "alsa:null",
+            "alsa:pipewire",
+            "alsa:surround51:CARD=PCH,DEV=0",
+            "alsa:plughw:CARD=0,DEV=0",
+            "alsa:sysdefault:CARD=PCH",
+            "wasapi:{0.0.0.00000000}",
+        ]
+        .map(|id| OutputDevice {
+            id: id.into(),
+            name: id.into(),
+        });
+        let ids: Vec<_> = selectable_devices(devices.into())
+            .into_iter()
+            .map(|device| device.id)
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "alsa:pipewire",
+                "alsa:sysdefault:CARD=PCH",
+                "wasapi:{0.0.0.00000000}"
+            ]
+        );
     }
 
     #[test]
@@ -5924,6 +6251,7 @@ mod tests {
             url: "navidrome:123".into(),
         };
         let local = MediaLocation::Local {
+            segment: None,
             path: "/music/a.flac".into(),
         };
         assert!(is_radio_location(&https));
@@ -5983,10 +6311,12 @@ mod tests {
 
     #[test]
     fn only_transport_commands_require_an_audio_device() {
-        assert!(command_needs_audio(&AudioCommand::Play {
+        assert!(command_needs_audio(&AudioCommand::Play(FileTrack {
             token: PlaybackToken(1),
-            path: "/a.flac".into()
-        }));
+            path: "/a.flac".into(),
+            segment: None,
+            level: Level::default(),
+        })));
         assert!(command_needs_audio(&AudioCommand::Pause));
         assert!(command_needs_audio(&AudioCommand::Resume));
         assert!(command_needs_audio(&AudioCommand::Seek(Duration::ZERO)));

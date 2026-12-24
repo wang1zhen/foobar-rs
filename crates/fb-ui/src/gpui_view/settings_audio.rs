@@ -1,4 +1,4 @@
-//! 设置里的播放输出：ReplayGain、5 段 EQ、转换目标。
+//! 设置里的播放输出：输出设备、ReplayGain、5 段 EQ、转换目标。
 //!
 //! EQ 拖动只改本地草稿，松手才发一次 `PreferencesChanged`；键盘每次按一下提交一次。
 
@@ -11,13 +11,14 @@ use gpui::{
     MouseMoveEvent, Pixels, Role, Window, canvas, div, px,
 };
 
+use crate::model::{OutputDeviceItem, UiAction, UiModel};
 use crate::prefs::UiPreferences;
 
-use super::GpuiView;
 use super::settings::{
     record_focus_bounds_at, settings_button, settings_chip, settings_section_title, settings_toggle,
 };
 use super::theme::{CAPTION_SIZE, Palette, SPACE_S, SPACE_XS, color};
+use super::{GpuiView, ViewAction};
 
 const EQ_LABELS: [&str; 5] = ["60 Hz", "230 Hz", "910 Hz", "3.6 kHz", "14 kHz"];
 const EQ_MIN: f32 = -12.0;
@@ -33,6 +34,9 @@ pub(crate) struct AudioSettingsState {
     pub(crate) eq_drafts: [f32; 5],
     drag: Option<usize>,
     slider_bounds: Rc<RefCell<[Option<Bounds<Pixels>>; 5]>>,
+    focus_refresh_devices: FocusHandle,
+    /// 第 0 个是“系统默认”，其余与 [`device_choices`] 对应。
+    focus_devices: Vec<FocusHandle>,
     focus_replaygain: FocusHandle,
     focus_eq_toggle: FocusHandle,
     focus_eq_reset: FocusHandle,
@@ -47,6 +51,8 @@ impl AudioSettingsState {
             eq_drafts: [0.0; 5],
             drag: None,
             slider_bounds: Rc::new(RefCell::new([None; 5])),
+            focus_refresh_devices: handle(),
+            focus_devices: vec![handle()],
             focus_replaygain: handle(),
             focus_eq_toggle: handle(),
             focus_eq_reset: handle(),
@@ -65,11 +71,13 @@ impl AudioSettingsState {
     }
 
     pub(crate) fn focus_order(&self) -> Vec<FocusHandle> {
-        let mut order = vec![
+        let mut order = vec![self.focus_refresh_devices.clone()];
+        order.extend(self.focus_devices.iter().cloned());
+        order.extend([
             self.focus_replaygain.clone(),
             self.focus_eq_toggle.clone(),
             self.focus_eq_reset.clone(),
-        ];
+        ]);
         order.extend(self.focus_sliders.iter().cloned());
         order.extend(self.focus_convert.iter().cloned());
         order
@@ -180,6 +188,59 @@ impl GpuiView {
         self.commit_prefs(cx);
     }
 
+    fn render_output_devices(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let choices = device_choices(&self.model);
+        let focus = &mut self.settings.audio.focus_devices;
+        focus.resize_with(choices.len() + 1, || cx.focus_handle().tab_stop(true));
+        let selected = self.model.output_device.as_ref().map(|device| &device.id);
+        let mut chips = div().flex().flex_wrap().gap(px(SPACE_XS));
+        let default = OutputDeviceItem {
+            id: String::new(),
+            name: "系统默认".into(),
+        };
+        for (index, device) in std::iter::once(&default).chain(&choices).enumerate() {
+            let id = (index > 0).then(|| device.id.clone());
+            chips = chips.child(settings_chip(
+                ("settings-output", index),
+                format!("settings-output-{index}"),
+                device.name.clone(),
+                selected == id.as_ref(),
+                &self.settings.audio.focus_devices[index],
+                &self.settings.bounds,
+                p,
+                cx,
+                move |_, cx| cx.emit(ViewAction(UiAction::SetOutputDevice(id.clone()))),
+            ));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_XS))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(CAPTION_SIZE))
+                            .text_color(color(p.on_surface_variant))
+                            .child("输出设备"),
+                    )
+                    .child(settings_button(
+                        "settings-output-refresh",
+                        "刷新设备",
+                        true,
+                        &self.settings.audio.focus_refresh_devices,
+                        &self.settings.bounds,
+                        p,
+                        cx,
+                        |_, _window, cx| cx.emit(ViewAction(UiAction::RefreshOutputDevices)),
+                    )),
+            )
+            .child(chips)
+    }
+
     #[allow(clippy::needless_range_loop)]
     pub(crate) fn render_audio_settings(
         &mut self,
@@ -193,6 +254,7 @@ impl GpuiView {
         let mut body = div().flex().flex_col().gap(px(SPACE_S));
         body = body
             .child(settings_section_title("播放与输出", &p))
+            .child(self.render_output_devices(&p, cx))
             .child(settings_toggle(
                 "settings-replaygain",
                 "应用 ReplayGain（有标签时）",
@@ -228,7 +290,7 @@ impl GpuiView {
                         div()
                             .text_size(px(CAPTION_SIZE))
                             .text_color(color(p.on_surface_variant))
-                            .child("调整在松开滑杆后应用；会有短暂音频重建。"),
+                            .child("调整在松开滑杆后应用。"),
                     )
                     .child(settings_button(
                         "settings-eq-reset",
@@ -368,6 +430,20 @@ impl GpuiView {
             );
         body
     }
+}
+
+/// 可选设备；已选但当前没接上的也列出来，免得看起来像没有选中任何设备。
+fn device_choices(model: &UiModel) -> Vec<OutputDeviceItem> {
+    let mut devices = model.output_devices.clone();
+    if let Some(chosen) = &model.output_device
+        && !devices.iter().any(|device| device.id == chosen.id)
+    {
+        devices.push(OutputDeviceItem {
+            id: chosen.id.clone(),
+            name: format!("{}（未连接）", chosen.name),
+        });
+    }
+    devices
 }
 
 fn draw_eq_slider(

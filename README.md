@@ -14,8 +14,8 @@ foobar2000 风格的跨平台音乐播放器，Rust + GPUI。M0–M6 与 GPUI �
 ## 已落地
 
 - `fb-core`：领域模型、可编辑布局树（split/remove/validate）、播放队列 / RepeatMode / PlaybackState / 快照、标题格式化子集。
-- `fb-library`：SQLite v4（WAL）、多目录增量扫描（未变化的文件不重新解析标签）、递归/glob 排除、lofty 标签/时长、文件名回退、搜索、播放列表、自动播放列表（查询语法）、真实封面缓存、评分、标签写回（同目录 `.bak` + 恢复）、M3U 导入导出、ReplayGain 标签；重扫/删除目录保留仍存在的播放列表条目。
-- `fb-audio`：rodio 0.23 播放本地文件、正在下载的文件和 HTTP(S) 流；`AudioHandle` 专用线程，命令/事件 + 原子 position + `PlaybackToken`；5 段 peaking EQ；PLS/M3U 解析、电台断线退避重连；无设备返回错误不 panic。
+- `fb-library`：SQLite v5（WAL）、多目录增量扫描（未变化的文件不重新解析标签）、递归/glob 排除、lofty 标签/时长、文件名回退、搜索、播放列表、自动播放列表（查询语法）、CUE 分轨（自动识别 UTF-8/Shift-JIS/GBK/Big5 编码）、真实封面缓存、评分、标签写回（同目录 `.bak` + 恢复）、M3U 导入导出、ReplayGain 标签；重扫/删除目录保留仍存在的播放列表条目。
+- `fb-audio`：专用线程 `AudioHandle`（命令/事件 + `PlaybackToken`）。每首曲目在自己的读取线程解码，下一首提前打开，**逐样本无缝衔接**；自带重采样；可选输出设备，拔掉后回退或等待恢复；5 段均衡器实时生效；每曲 ReplayGain；FLAC/MP3/WAV/OGG/M4A/AAC 内建解码，Opus/WavPack/APE/Musepack/AIFF 通过系统 `ffmpeg`；正在下载的文件、HTTP(S) 流、PLS/M3U 解析、电台断线退避重连。
 - `fb-ui`：裸 GPUI 界面，数据驱动的 `UiModel` / `UiAction`；4 个布局预设 + 面板尺寸拖动、深/浅/高对比配色、多目录媒体库、列配置、快捷键、真实封面、评分、标签编辑、自动列表、M3U、网络电台、Navidrome、ReplayGain/均衡器、插件声明式面板、虚拟化列表、随包 Noto Sans / Noto Sans CJK SC。**不提供任意纵向/横向分裂编辑**。
 - `fb-app`：窗口壳与宿主。扫描、封面解码、音频、远程、插件、转换都在后台线程；系统媒体键（souvlaki）、托盘（Linux 用 ksni，Windows/macOS 用 tray-icon）、可选全局热键、可选系统钥匙串；随机/循环等偏好写入 `settings.json`（原子保存并保留 `.bak`，不含凭据）。
 - `fb-remote`：Navidrome/OpenSubsonic 客户端（API Key/legacy 认证、扩展探测、浏览与搜索、封面、now-playing/submission scrobble、后台 worker）；边下边播，下载与浏览并发，可取消；拒绝 XML/JSON 错误文档。**断点续传未实现**。
@@ -69,10 +69,10 @@ cargo build -p fb-app
 - 全局热键默认关闭，在“设置 → 快捷键”里打开；组合为 Ctrl+Alt 加界面快捷键的主键（默认 Ctrl+Alt+Space/←/→）。支持 X11、Windows、macOS；Wayland 没有通用 API，会提示改用媒体键。
 - 托盘图标名与安装的主题图标一致；未安装时使用程序自带的位图。
 
-### 音频 spike / worker
+### 音频 worker
 
 ```sh
-cargo run -p fb-audio --example spike -- /path/to/music.flac
+cargo run -p fb-audio --example devices   # 列出输出设备
 cargo run -p fb-audio --example worker_spike -- /path/to/music.flac
 ```
 
@@ -159,10 +159,12 @@ amd64/arm64）；自动更新未做。
 - **远程凭据**：默认只在本会话使用；打开“记住凭据”后存入系统钥匙串并在启动时自动连接，断开连接即删除。Linux 需要 Secret Service（KWallet/GNOME Keyring），条目标签由 GPUI 固定为 `zed-github-account`，并非 Zed 创建。
 - **WASM**：自定义 UI、签名/信任链、插件市场未实现；远程源只按域名 allowlist，不防 DNS rebinding/私网 IP。墙钟时限在宿主调用时检查，纯计算由 fuel 限制。
 - **DSP/可视化**：仅有可行性文档，未接入实时音频；当前 EQ 是内建 5 段，不是 WASM DSP。
-- **转换器**：调用系统 ffmpeg，需本机安装。
+- **ffmpeg**：转换器和 Opus/WavPack/APE/Musepack/AIFF 播放都调用系统 ffmpeg（可用 `FOOBAR_RS_FFMPEG` 指定），需本机安装。
+- **CUE**：支持独立的 `.cue` 文件，不读 FLAC 内嵌的 CUESHEET；分轨曲目不能编辑标签。
+- **无缝播放**：随机 + 全部循环时，一轮结束到下一轮开头不预读；未缓存的远程曲目也不能预读。
 - **标签编辑**：同目录首次写前生成 `.bak`，之后编辑保留最早备份；文件写成功但 DB 更新失败时可能不一致，需重扫/恢复。
 - **网络电台**：支持直连流和 PLS/M3U 列表，断线自动重连最多 5 次；不支持 HLS/DASH 与 seek。真实 SHOUTcast/ICY、AAC/MP3 长流未实机验证。
-- **EQ/ReplayGain**：EQ 切换会重建音源，可能听到短暂间隙；ReplayGain 有峰值标签时会限制增益以防削波。目录封面单独更换后，要等该专辑曲目变化才会刷新。
+- **ReplayGain**：有峰值标签时会限制增益以防削波。目录封面单独更换后，要等该专辑曲目变化才会刷新。
 - **系统媒体键**：Linux 已完成 MPRIS 服务注册与元数据同步；真实媒体键、Windows SMTC、macOS Now Playing 未实机验证；第二个实例同名 MPRIS 未隔离。
 - **布局/列/快捷键**：已提供 4 个预设与尺寸拖动；列宽拖拽、设置项点击、真实鼠标拖动只做了 headless 测试，真实交互未逐项验收。
 - **多目录媒体库**：支持每目录递归/globs 排除；重叠或嵌套根目录有测试覆盖。目录选择器的真实 KDE 门户交互未验证。
@@ -179,7 +181,7 @@ amd64/arm64）；自动更新未做。
 2. **封面/评分/M3U/自动列表**：确认专辑网格显示真实封面；点星级评分并重启保留；导出/导入 M3U；新建自动列表并验证 rating/artist/format 查询与动态计数。
 3. **Navidrome**：在“远程源”填 URL + API Key 或用户名/密码；确认专辑分页、搜索、封面、点曲目后边下边播、下载中 seek、切歌、服务端 scrobble 记录；打开“记住凭据”重启后自动连接，断开后钥匙串条目被删除。
 4. **布局/定制**：设置里切换经典/紧凑/专注/极简；进入布局编辑拖动导航/检查器/播放栏边缘；切换明暗；改列可见性/顺序/自定义格式/快捷键；重启确认偏好保留。
-5. **ReplayGain/EQ**：播放带 ReplayGain 标签的曲目，切换设置开关听音量变化；调整 5 段 EQ 后松开滑杆，确认效果与短暂重建间隙。
+5. **ReplayGain/EQ**：播放带 ReplayGain 标签的曲目，切换设置开关听音量变化；播放中调整 5 段 EQ，确认立即生效且没有断音。
 6. **媒体键 / 托盘 / 热键**：播放时按系统 Play/Pause/Next/Previous；可用 `busctl --user list | grep foobar-rs` 检查 Linux MPRIS 服务。托盘应出现图标且菜单各项有效。打开全局热键，在别的窗口按 Ctrl+Alt+Space。
 7. **插件**：
    ```sh

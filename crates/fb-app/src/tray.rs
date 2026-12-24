@@ -296,6 +296,7 @@ mod tests {
         Track {
             id: TrackId::new("local:1"),
             location: MediaLocation::Local {
+                segment: None,
                 path: "/music/a.flac".into(),
             },
             title: title.into(),

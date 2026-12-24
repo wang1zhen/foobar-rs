@@ -10,6 +10,9 @@ use std::{
     process::{Command, Stdio},
 };
 
+use fb_core::Segment;
+use fb_library::TrackRecord;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConvertFormat {
     Flac,
@@ -45,6 +48,70 @@ impl ConvertFormat {
             Self::Wav => &["-c:a", "pcm_s16le"],
         }
     }
+}
+
+/// 一首待转换的曲目。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConvertInput {
+    pub path: PathBuf,
+    /// CUE 分轨：只转换这一段，并用曲目自己的标签。
+    pub cue: Option<CueInput>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CueInput {
+    pub segment: Segment,
+    /// 输出文件名（不含扩展名）。
+    pub name: String,
+    /// 写入输出文件的 ffmpeg 标签。
+    pub tags: Vec<(&'static str, String)>,
+}
+
+impl ConvertInput {
+    pub fn new(track: &TrackRecord) -> Self {
+        let cue = track.segment.map(|segment| {
+            let number = track.track_no.unwrap_or(0);
+            let text = |key, value: &Option<String>| value.clone().map(|value| (key, value));
+            let count = |key, value: Option<u32>| value.map(|value| (key, value.to_string()));
+            CueInput {
+                segment,
+                name: file_name(&format!("{number:02} {}", track.title)),
+                tags: [
+                    Some(("title", track.title.clone())),
+                    text("artist", &track.artist),
+                    text("album", &track.album),
+                    text("album_artist", &track.album_artist),
+                    count("track", track.track_no),
+                    count("disc", track.disc_no),
+                    count("date", track.year),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+            }
+        });
+        Self {
+            path: track.path.clone(),
+            cue,
+        }
+    }
+}
+
+/// 标题里不能进文件名的字符换成下划线。
+fn file_name(title: &str) -> String {
+    title
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || r#"<>:"/\|?*"#.contains(ch) {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .take(120)
+        .collect::<String>()
+        .trim_end_matches(['.', ' '])
+        .to_owned()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -93,11 +160,15 @@ fn probe(path: &Path) -> bool {
 }
 
 /// 目标已存在时追加 ` (1)`, ` (2)`…，同目录同格式也不会覆盖源文件。
-pub fn output_path(input: &Path, out_dir: &Path, format: ConvertFormat) -> PathBuf {
-    let stem = input
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "track".to_owned());
+pub fn output_path(input: &ConvertInput, out_dir: &Path, format: ConvertFormat) -> PathBuf {
+    let stem = match &input.cue {
+        Some(cue) => cue.name.clone(),
+        None => input
+            .path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "track".to_owned()),
+    };
     let extension = format.extension();
     let mut candidate = out_dir.join(format!("{stem}.{extension}"));
     let mut index = 1;
@@ -110,18 +181,34 @@ pub fn output_path(input: &Path, out_dir: &Path, format: ConvertFormat) -> PathB
 
 pub fn convert_file(
     ffmpeg: &Path,
-    input: &Path,
+    input: &ConvertInput,
     out: &Path,
     format: ConvertFormat,
 ) -> Result<(), String> {
-    let output = Command::new(ffmpeg)
-        .arg("-hide_banner")
-        .arg("-loglevel")
-        .arg("error")
+    let mut command = Command::new(ffmpeg);
+    command.args(["-hide_banner", "-loglevel", "error"]);
+    if let Some(cue) = &input.cue {
+        let seconds = |time: std::time::Duration| format!("{:.6}", time.as_secs_f64());
+        command.args(["-ss", &seconds(cue.segment.start)]);
+        if let Some(end) = cue.segment.end {
+            command.args(["-to", &seconds(end)]);
+        }
+    }
+    command
         .arg("-i")
-        .arg(input)
+        .arg(&input.path)
         .args(format.codec_args())
-        .args(["-vn", "-map_metadata", "0", "-n"])
+        .args([
+            "-vn",
+            "-map_metadata",
+            // 整轨文件的标签（含内嵌 CUE）不属于单曲。
+            if input.cue.is_some() { "-1" } else { "0" },
+        ]);
+    for (key, value) in input.cue.iter().flat_map(|cue| &cue.tags) {
+        command.arg("-metadata").arg(format!("{key}={value}"));
+    }
+    let output = command
+        .arg("-n")
         .arg(out)
         .stdin(Stdio::null())
         .output()
@@ -146,7 +233,11 @@ pub fn convert_file(
     })
 }
 
-pub fn convert_batch(inputs: &[PathBuf], out_dir: &Path, format: ConvertFormat) -> BatchReport {
+pub fn convert_batch(
+    inputs: &[ConvertInput],
+    out_dir: &Path,
+    format: ConvertFormat,
+) -> BatchReport {
     let Some(ffmpeg) = ffmpeg_path() else {
         return BatchReport {
             converted: 0,
@@ -160,13 +251,13 @@ pub fn convert_batch(inputs: &[PathBuf], out_dir: &Path, format: ConvertFormat) 
 
 pub fn convert_batch_with_ffmpeg(
     ffmpeg: &Path,
-    inputs: &[PathBuf],
+    inputs: &[ConvertInput],
     out_dir: &Path,
     format: ConvertFormat,
 ) -> BatchReport {
     let mut report = BatchReport::default();
     for input in inputs {
-        if !input.is_file() {
+        if !input.path.is_file() {
             report.skipped += 1;
             continue;
         }
@@ -177,7 +268,7 @@ pub fn convert_batch_with_ffmpeg(
                 report.failed += 1;
                 report
                     .errors
-                    .push(format!("{}：{message}", input.display()));
+                    .push(format!("{}：{message}", input.path.display()));
             }
         }
     }
@@ -199,6 +290,10 @@ pub fn report_status(report: &BatchReport) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    fn whole(path: PathBuf) -> ConvertInput {
+        ConvertInput { path, cue: None }
+    }
 
     fn wav_bytes() -> Vec<u8> {
         let sample_rate = 8_000u32;
@@ -253,6 +348,7 @@ mod tests {
         fs::create_dir(&out).unwrap();
         let input = dir.path().join("song.flac");
         fs::write(&input, b"x").unwrap();
+        let input = whole(input);
 
         let first = output_path(&input, &out, ConvertFormat::Mp3);
         assert_eq!(first, out.join("song.mp3"));
@@ -298,7 +394,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("song.wav");
         fs::write(&input, wav_bytes()).unwrap();
-        let missing = dir.path().join("missing.wav");
+        let (input, missing) = (whole(input), whole(dir.path().join("missing.wav")));
         let out = dir.path().join("out");
         fs::create_dir(&out).unwrap();
 
@@ -333,6 +429,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("tone.wav");
         fs::write(&input, wav_bytes()).unwrap();
+        let input = whole(input);
         let out = dir.path().join("out");
         fs::create_dir(&out).unwrap();
 
@@ -347,5 +444,24 @@ mod tests {
         let wav_bytes = fs::read(&wav).unwrap();
         assert!(wav_bytes.len() > 4);
         assert_eq!(&wav_bytes[..4], b"RIFF");
+
+        // CUE 分轨只输出自己的那一段。
+        let cue = ConvertInput {
+            path: input.path.clone(),
+            cue: Some(CueInput {
+                segment: Segment {
+                    start: std::time::Duration::from_millis(25),
+                    end: Some(std::time::Duration::from_millis(75)),
+                },
+                name: file_name("02 AC/DC?"),
+                tags: vec![("title", "AC/DC?".into())],
+            }),
+        };
+        let part = output_path(&cue, &out, ConvertFormat::Wav);
+        assert_eq!(part, out.join("02 AC_DC_.wav"));
+        convert_file(&ffmpeg, &cue, &part, ConvertFormat::Wav).unwrap();
+        let length = fs::metadata(&part).unwrap().len();
+        // 50 ms 的 8 kHz 单声道 16 位，加上文件头和标签。
+        assert!((800..1_100).contains(&length), "{length}");
     }
 }

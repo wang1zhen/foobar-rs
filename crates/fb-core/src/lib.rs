@@ -16,5 +16,5 @@ pub use layout::{
 };
 pub use playback::{PlaybackSnapshot, PlaybackState, PlaybackStatus, Queue, RepeatMode};
 pub use title_format::{FieldLookup, FieldMap, FormatError, format, validate};
-pub use track::{MediaLocation, Track, TrackId};
+pub use track::{MediaLocation, Segment, Track, TrackId};
 pub use transfer::{Availability, Transfer};

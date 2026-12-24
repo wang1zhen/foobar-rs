@@ -10,6 +10,7 @@
 //! ([`Library::replace_folder`]) so the main thread never sees a half-scanned
 //! folder.
 
+mod cue;
 mod error;
 mod library;
 mod model;

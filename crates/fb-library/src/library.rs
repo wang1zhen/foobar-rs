@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use fb_core::TrackId;
+use fb_core::{Segment, TrackId};
 use lofty::config::WriteOptions;
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::tag::{Accessor, ItemKey, Tag, items::Timestamp};
@@ -17,7 +17,7 @@ use crate::{
     PlaylistSummary, TagEdit, TrackRecord,
 };
 
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 pub const DEFAULT_PLAYLIST: &str = "Default";
 
 const SCHEMA_V1: &str = r#"
@@ -84,6 +84,55 @@ ALTER TABLE tracks ADD COLUMN rg_album_peak REAL;
 UPDATE tracks SET modified = NULL;
 "#;
 
+/// v4 → v5: several CUE tracks may share a file, so `path` is no longer unique.
+/// SQLite cannot drop a constraint, hence the rebuild; [`migrate`] switches
+/// foreign keys off so that playlists survive the `DROP TABLE`.
+const SCHEMA_V5: &str = r#"
+CREATE TABLE tracks_v5 (
+    id            TEXT PRIMARY KEY NOT NULL,
+    path          TEXT NOT NULL,
+    folder        TEXT NOT NULL,
+    title         TEXT NOT NULL,
+    artist        TEXT,
+    album         TEXT,
+    album_artist  TEXT,
+    track_no      INTEGER,
+    disc_no       INTEGER,
+    year          INTEGER,
+    duration_ms   INTEGER,
+    format        TEXT NOT NULL,
+    size          INTEGER NOT NULL,
+    modified      INTEGER,
+    rating        INTEGER NOT NULL DEFAULT 0,
+    cover_hash    TEXT,
+    rg_track_gain REAL,
+    rg_track_peak REAL,
+    rg_album_gain REAL,
+    rg_album_peak REAL,
+    -- Part of the file, in nanoseconds. NULL start: the whole file.
+    start_ns      INTEGER,
+    end_ns        INTEGER
+);
+INSERT INTO tracks_v5
+    SELECT id, path, folder, title, artist, album, album_artist, track_no, disc_no,
+           year, duration_ms, format, size, modified, rating, cover_hash,
+           rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak, NULL, NULL
+    FROM tracks;
+DROP TABLE tracks;
+ALTER TABLE tracks_v5 RENAME TO tracks;
+CREATE INDEX tracks_folder_idx ON tracks(folder);
+CREATE INDEX tracks_path_idx ON tracks(path);
+"#;
+
+/// M3U comment naming the CUE track that the following path refers to.
+const M3U_CUE_TRACK: &str = "#FOOBAR-RS-CUE-TRACK:";
+
+/// Columns read by [`row_to_record`], in order.
+const TRACK_COLUMNS: &str = "t.id, t.path, t.title, t.artist, t.album, t.album_artist,
+    t.track_no, t.disc_no, t.year, t.duration_ms, t.format, t.size, t.modified, t.rating,
+    t.cover_hash, t.rg_track_gain, t.rg_track_peak, t.rg_album_gain, t.rg_album_peak,
+    t.start_ns, t.end_ns";
+
 /// A SQLite-backed local library.
 ///
 /// The connection is not `Sync`: open one `Library` per thread, or keep a
@@ -123,7 +172,7 @@ impl Library {
     /// Replace the records for the folder `root` in one transaction.
     ///
     /// Records are upserted by id; tracks previously stored under `root` whose
-    /// paths are no longer present are deleted. Playlists and their entries
+    /// ids are no longer present are deleted. Playlists and their entries
     /// for surviving tracks are untouched. Covers in `covers` are stored by
     /// hash, and existing ratings are preserved across rescans.
     pub fn replace_folder_with_covers(
@@ -136,8 +185,8 @@ impl Library {
         let tx = self.conn.transaction()?;
 
         tx.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS fb_keep_paths (path TEXT PRIMARY KEY) WITHOUT ROWID;
-             DELETE FROM fb_keep_paths;",
+            "CREATE TEMP TABLE IF NOT EXISTS fb_keep_ids (id TEXT PRIMARY KEY) WITHOUT ROWID;
+             DELETE FROM fb_keep_ids;",
         )?;
 
         {
@@ -147,15 +196,16 @@ impl Library {
                 insert_cover.execute(params![hash, cover.mime, cover.data])?;
             }
 
-            let mut keep = tx.prepare("INSERT OR IGNORE INTO fb_keep_paths(path) VALUES (?1)")?;
+            let mut keep = tx.prepare("INSERT OR IGNORE INTO fb_keep_ids(id) VALUES (?1)")?;
             let mut upsert = tx.prepare(
                 "INSERT INTO tracks
                     (id, path, folder, title, artist, album, album_artist,
                      track_no, disc_no, year, duration_ms, format, size, modified,
                      rating, cover_hash,
-                     rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak)
+                     rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak,
+                     start_ns, end_ns)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                         ?17, ?18, ?19, ?20)
+                         ?17, ?18, ?19, ?20, ?21, ?22)
                  ON CONFLICT(id) DO UPDATE SET
                     path = excluded.path,
                     folder = excluded.folder,
@@ -174,12 +224,14 @@ impl Library {
                     rg_track_gain = excluded.rg_track_gain,
                     rg_track_peak = excluded.rg_track_peak,
                     rg_album_gain = excluded.rg_album_gain,
-                    rg_album_peak = excluded.rg_album_peak",
+                    rg_album_peak = excluded.rg_album_peak,
+                    start_ns = excluded.start_ns,
+                    end_ns = excluded.end_ns",
             )?;
 
             for record in records {
                 let path = path_text(&record.path);
-                keep.execute([&path])?;
+                keep.execute([record.id.as_str()])?;
                 upsert.execute(params![
                     record.id.as_str(),
                     path,
@@ -201,6 +253,13 @@ impl Library {
                     record.rg_track_peak.map(f64::from),
                     record.rg_album_gain.map(f64::from),
                     record.rg_album_peak.map(f64::from),
+                    record
+                        .segment
+                        .map(|segment| segment.start.as_nanos() as i64),
+                    record
+                        .segment
+                        .and_then(|segment| segment.end)
+                        .map(|end| end.as_nanos() as i64),
                 ])?;
             }
         }
@@ -208,7 +267,7 @@ impl Library {
         tx.execute(
             "DELETE FROM tracks
              WHERE folder = ?1
-               AND path NOT IN (SELECT path FROM fb_keep_paths)",
+               AND id NOT IN (SELECT id FROM fb_keep_ids)",
             [&folder],
         )?;
         tx.commit()?;
@@ -293,6 +352,9 @@ impl Library {
             .track_by_id(track)?
             .ok_or_else(|| Error::TrackNotFound(track.clone()))?;
 
+        if record.segment.is_some() {
+            return Err(Error::CueTrack(track.clone()));
+        }
         ensure_backup(&record.path)?;
         write_tags(&record.path, edit)?;
 
@@ -331,6 +393,9 @@ impl Library {
         let record = self
             .track_by_id(track)?
             .ok_or_else(|| Error::TrackNotFound(track.clone()))?;
+        if record.segment.is_some() {
+            return Err(Error::CueTrack(track.clone()));
+        }
         let backup = backup_path(&record.path)?;
         if !backup.exists() {
             return Err(Error::BackupMissing(backup));
@@ -367,14 +432,13 @@ impl Library {
         }
         let pattern = format!("%{}%", escape_like(query));
         self.query_tracks(
-            "SELECT id, path, title, artist, album, album_artist, track_no, disc_no,
-                    year, duration_ms, format, size, modified, rating, cover_hash,
-                    rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak
-             FROM tracks
-             WHERE title LIKE ?1 ESCAPE '\\'
-                OR artist LIKE ?1 ESCAPE '\\'
-                OR album LIKE ?1 ESCAPE '\\'
-             ORDER BY path",
+            &format!(
+                "SELECT {TRACK_COLUMNS} FROM tracks t
+                 WHERE t.title LIKE ?1 ESCAPE '\\'
+                    OR t.artist LIKE ?1 ESCAPE '\\'
+                    OR t.album LIKE ?1 ESCAPE '\\'
+                 ORDER BY t.path, t.start_ns"
+            ),
             [pattern],
         )
     }
@@ -428,14 +492,13 @@ impl Library {
     /// Tracks in playlist order.
     pub fn playlist_tracks(&self, playlist: i64) -> Result<Vec<TrackRecord>> {
         self.query_tracks(
-            "SELECT t.id, t.path, t.title, t.artist, t.album, t.album_artist,
-                    t.track_no, t.disc_no, t.year, t.duration_ms, t.format, t.size,
-                    t.modified, t.rating, t.cover_hash, t.rg_track_gain, t.rg_track_peak,
-                    t.rg_album_gain, t.rg_album_peak
-             FROM playlist_items i
-             JOIN tracks t ON t.id = i.track_id
-             WHERE i.playlist_id = ?1
-             ORDER BY i.position",
+            &format!(
+                "SELECT {TRACK_COLUMNS}
+                 FROM playlist_items i
+                 JOIN tracks t ON t.id = i.track_id
+                 WHERE i.playlist_id = ?1
+                 ORDER BY i.position"
+            ),
             [playlist],
         )
     }
@@ -541,6 +604,10 @@ impl Library {
             let seconds = track.duration.map_or(0, |duration| duration.as_secs());
             let artist = track.artist.as_deref().unwrap_or("");
             output.push_str(&format!("#EXTINF:{seconds},{artist} - {}\n", track.title));
+            // Other players see the whole file; import_m3u finds the track again.
+            if let (Some(_), Some(number)) = (track.segment, track.track_no) {
+                output.push_str(&format!("{M3U_CUE_TRACK}{number}\n"));
+            }
             output.push_str(&path_text(&std::path::absolute(&track.path)?));
             output.push('\n');
         }
@@ -561,26 +628,37 @@ impl Library {
 
         // Index both stored and canonical forms so platform prefixes, symlinks
         // and case differences between the scan and the M3U do not matter.
-        let mut paths: HashMap<PathBuf, String> = HashMap::new();
+        let mut paths: HashMap<PathBuf, Vec<(String, Option<u32>)>> = HashMap::new();
         {
-            let mut stmt = self.conn.prepare("SELECT id, path FROM tracks")?;
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, path, track_no FROM tracks ORDER BY path, start_ns")?;
             let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(1)?,
+                    (row.get::<_, String>(0)?, row.get::<_, Option<u32>>(2)?),
+                ))
             })?;
             for row in rows {
-                let (id, path) = row?;
+                let (path, track) = row?;
                 let path = PathBuf::from(path);
-                if let Ok(canonical) = fs::canonicalize(&path) {
-                    paths.insert(canonical, id.clone());
+                if let Ok(canonical) = fs::canonicalize(&path)
+                    && canonical != path
+                {
+                    paths.entry(canonical).or_default().push(track.clone());
                 }
-                paths.insert(path, id);
+                paths.entry(path).or_default().push(track);
             }
         }
 
         let mut track_ids = Vec::new();
         let mut skipped = 0;
+        let mut cue_track: Option<u32> = None;
         for line in content.lines() {
             let line = line.trim();
+            if let Some(number) = line.strip_prefix(M3U_CUE_TRACK) {
+                cue_track = number.trim().parse().ok();
+            }
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -592,14 +670,21 @@ impl Library {
                 base.join(raw)
             };
             let canonical = fs::canonicalize(&joined).ok();
-            let track_id = canonical
+            let wanted = cue_track.take();
+            let found = canonical
                 .as_ref()
                 .and_then(|canonical| paths.get(canonical))
-                .or_else(|| paths.get(&joined))
-                .cloned();
-            match track_id {
-                Some(track_id) => track_ids.push(TrackId::new(track_id)),
-                None => skipped += 1,
+                .or_else(|| paths.get(&joined));
+            let before = track_ids.len();
+            // Without a track number a file stands for all its tracks.
+            for (id, number) in found.into_iter().flatten() {
+                if found.is_some_and(|all| all.len() == 1) || wanted.is_none() || *number == wanted
+                {
+                    track_ids.push(TrackId::new(id.clone()));
+                }
+            }
+            if track_ids.len() == before {
+                skipped += 1;
             }
         }
 
@@ -631,20 +716,14 @@ impl Library {
 
     fn tracks(&self) -> Result<Vec<TrackRecord>> {
         self.query_tracks(
-            "SELECT id, path, title, artist, album, album_artist, track_no, disc_no,
-                    year, duration_ms, format, size, modified, rating, cover_hash,
-                    rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak
-             FROM tracks ORDER BY path",
+            &format!("SELECT {TRACK_COLUMNS} FROM tracks t ORDER BY t.path, t.start_ns"),
             [],
         )
     }
 
     fn track_by_id(&self, id: &TrackId) -> Result<Option<TrackRecord>> {
         let mut tracks = self.query_tracks(
-            "SELECT id, path, title, artist, album, album_artist, track_no, disc_no,
-                    year, duration_ms, format, size, modified, rating, cover_hash,
-                    rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak
-             FROM tracks WHERE id = ?1",
+            &format!("SELECT {TRACK_COLUMNS} FROM tracks t WHERE t.id = ?1"),
             [id.as_str()],
         )?;
         Ok(tracks.pop())
@@ -676,7 +755,7 @@ impl Library {
 }
 
 fn migrate(conn: &mut Connection) -> Result<()> {
-    let mut version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(Error::SchemaTooNew {
             found: version,
@@ -684,6 +763,14 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         });
     }
 
+    // Has no effect inside a transaction, so it has to happen out here.
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let migrated = run_migrations(conn, version);
+    conn.pragma_update(None, "foreign_keys", true)?;
+    migrated
+}
+
+fn run_migrations(conn: &mut Connection, mut version: i64) -> Result<()> {
     while version < SCHEMA_VERSION {
         let tx = conn.transaction()?;
         let script = match version {
@@ -691,6 +778,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             1 => SCHEMA_V2,
             2 => SCHEMA_V3,
             3 => SCHEMA_V4,
+            4 => SCHEMA_V5,
             from => return Err(Error::MissingMigration { from }),
         };
         tx.execute_batch(script)?;
@@ -702,9 +790,15 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 }
 
 fn row_to_record(row: &Row<'_>) -> rusqlite::Result<TrackRecord> {
+    let from_nanos = |nanos: i64| Duration::from_nanos(nanos.max(0) as u64);
+    let end: Option<i64> = row.get(20)?;
     Ok(TrackRecord {
         id: TrackId::new(row.get::<_, String>(0)?),
         path: PathBuf::from(row.get::<_, String>(1)?),
+        segment: row.get::<_, Option<i64>>(19)?.map(|start| Segment {
+            start: from_nanos(start),
+            end: end.map(from_nanos),
+        }),
         title: row.get(2)?,
         artist: row.get(3)?,
         album: row.get(4)?,

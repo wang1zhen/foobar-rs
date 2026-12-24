@@ -11,7 +11,7 @@ use fb_ui::model::{
     RemoteAlbumItem, RemoteTrackItem, RemoteView, TagEditItem, TrackItem, UiAction, UiModel,
 };
 use fb_ui::prefs::{LayoutPreset, UiPreferences};
-use fb_ui::{Command, KeyCombo};
+use fb_ui::{Command, KeyCombo, OutputDeviceItem};
 use gpui::{
     AppContext as _, ClipboardItem, Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
     MouseButton, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, Subscription,
@@ -1724,14 +1724,44 @@ fn settings_focus_order_reaches_audio_controls(cx: &mut TestAppContext) {
     let (_recorder, _actions, prefs) = observe(&view, cx);
     open_settings_panel(cx);
 
-    // 空目录时顺序：关闭、添加、扫描、ReplayGain、EQ 开关、重置、第 1 段滑杆。
-    cx.simulate_keystrokes("tab tab tab tab tab tab");
+    // 空目录时顺序：关闭、添加、扫描、刷新设备、系统默认、ReplayGain、EQ 开关、
+    // 重置、第 1 段滑杆。
+    cx.simulate_keystrokes("tab tab tab tab tab tab tab tab");
     cx.simulate_keystrokes("right");
     refresh(cx);
     let recorded = prefs.borrow().clone();
     assert_eq!(recorded.len(), 1, "焦点应到达 EQ 滑杆并可键盘提交");
     assert_eq!(recorded[0].eq_gains[0], 0.5);
     assert!(cx.debug_bounds("settings-modal").is_some());
+}
+
+#[gpui::test]
+fn settings_choose_an_output_device(cx: &mut TestAppContext) {
+    let device = |id: &str| OutputDeviceItem {
+        id: id.into(),
+        name: format!("设备 {id}"),
+    };
+    // 选定的设备已拔掉，仍要列出来。
+    let model = UiModel {
+        output_devices: vec![device("a"), device("b")],
+        output_device: Some(device("gone")),
+        ..UiModel::default()
+    };
+    let (view, cx) = open(cx, model, UiPreferences::default(), 1280.0, 2200.0);
+    let (_recorder, actions, _prefs) = observe(&view, cx);
+    open_settings_panel(cx);
+    assert!(cx.debug_bounds("settings-output-3").is_some());
+    click(cx, "settings-output-2");
+    click(cx, "settings-output-0");
+    click(cx, "settings-output-refresh");
+    assert_eq!(
+        *actions.borrow(),
+        [
+            UiAction::SetOutputDevice(Some("b".into())),
+            UiAction::SetOutputDevice(None),
+            UiAction::RefreshOutputDevices,
+        ]
+    );
 }
 
 #[gpui::test]
@@ -1871,8 +1901,8 @@ fn settings_keyboard_focus_scrolls_controls_into_view(cx: &mut TestAppContext) {
     let (_recorder, _actions, _prefs) = observe(&view, cx);
     open_settings_panel(cx);
 
-    // 正向：43 次 Tab 到自定义格式输入，再多 3 次到第一条快捷键输入。
-    for _ in 0..43 {
+    // 正向：45 次 Tab 到自定义格式输入，再多 3 次到第一条快捷键输入。
+    for _ in 0..45 {
         cx.simulate_keystrokes("tab");
         refresh(cx);
     }

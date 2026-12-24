@@ -1,9 +1,9 @@
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
-use fb_core::TrackId;
+use fb_core::{Segment, TrackId};
 use serde::{Deserialize, Serialize};
 
-/// One file on disk and the tags read from it.
+/// One file on disk and the tags read from it, or one track of a CUE sheet.
 ///
 /// `modified` is seconds since the Unix epoch. Tracks without usable tags fall
 /// back to the file stem and extension rather than being dropped.
@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 pub struct TrackRecord {
     pub id: TrackId,
     pub path: PathBuf,
+    /// The part of `path` this track covers, when it comes from a CUE sheet.
+    #[serde(default)]
+    pub segment: Option<Segment>,
     pub title: String,
     pub artist: Option<String>,
     pub album: Option<String>,
