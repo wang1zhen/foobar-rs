@@ -7,6 +7,7 @@ pub mod layout;
 pub mod playback;
 pub mod title_format;
 pub mod track;
+pub mod transfer;
 
 pub use config::{AppConfig, CONFIG_VERSION};
 pub use layout::{
@@ -16,3 +17,4 @@ pub use layout::{
 pub use playback::{PlaybackSnapshot, PlaybackState, PlaybackStatus, Queue, RepeatMode};
 pub use title_format::{FieldLookup, FieldMap, FormatError, format, validate};
 pub use track::{MediaLocation, Track, TrackId};
+pub use transfer::{Availability, Transfer};

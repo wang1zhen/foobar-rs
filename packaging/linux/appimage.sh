@@ -26,7 +26,8 @@ mkdir -p "$appdir/usr/bin" \
          "$appdir/usr/share/applications" \
          "$appdir/usr/share/icons/hicolor/scalable/apps" \
          "$appdir/usr/share/icons/hicolor/256x256/apps" \
-         "$appdir/usr/share/metainfo"
+         "$appdir/usr/share/metainfo" \
+         "$appdir/usr/share/doc/foobar-rs/assets/fonts"
 install -m755 target/release/fb-app "$appdir/usr/bin/fb-app"
 sed 's|^Exec=.*|Exec=fb-app|' assets/linux/io.github.wang1zhen.foobar-rs.desktop \
     > "$appdir/usr/share/applications/io.github.wang1zhen.foobar-rs.desktop"
@@ -37,6 +38,8 @@ install -m644 assets/icons/io.github.wang1zhen.foobar-rs.png \
     "$appdir/usr/share/icons/hicolor/256x256/apps/io.github.wang1zhen.foobar-rs.png"
 install -m644 assets/linux/io.github.wang1zhen.foobar-rs.appdata.xml \
     "$appdir/usr/share/metainfo/io.github.wang1zhen.foobar-rs.appdata.xml"
+install -m644 LICENSE THIRD_PARTY.md "$appdir/usr/share/doc/foobar-rs/"
+install -m644 assets/fonts/OFL-*.txt "$appdir/usr/share/doc/foobar-rs/assets/fonts/"
 # appimagetool 要求在 AppDir 根目录放 .desktop 和与之同名的图标。
 cp "$appdir/usr/share/applications/io.github.wang1zhen.foobar-rs.desktop" "$appdir/io.github.wang1zhen.foobar-rs.desktop"
 cp "$appdir/usr/share/icons/hicolor/256x256/apps/io.github.wang1zhen.foobar-rs.png" "$appdir/io.github.wang1zhen.foobar-rs.png"

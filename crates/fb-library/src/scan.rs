@@ -72,6 +72,20 @@ pub fn scan_dir(root: impl AsRef<Path>) -> ScanReport {
 ///
 /// With `recursive = false`, only files directly inside `root` are visited.
 pub fn scan_dir_with_options(root: impl AsRef<Path>, options: &ScanOptions) -> ScanReport {
+    scan_dir_incremental(root, options, &HashMap::new())
+}
+
+/// Like [`scan_dir_with_options`], but reuses the record in `known` for files
+/// whose size and modification time have not changed instead of re-reading tags.
+///
+/// Folder images are still looked up, so an added or replaced `cover.jpg` is
+/// picked up. Deleting a folder image is only noticed once the track itself
+/// changes, because a stored hash does not say where the cover came from.
+pub fn scan_dir_incremental(
+    root: impl AsRef<Path>,
+    options: &ScanOptions,
+    known: &HashMap<PathBuf, TrackRecord>,
+) -> ScanReport {
     let requested = root.as_ref();
     let root = match std::path::absolute(requested) {
         Ok(root) => root,
@@ -119,6 +133,13 @@ pub fn scan_dir_with_options(root: impl AsRef<Path>, options: &ScanOptions) -> S
         let Some(format) = format_for(&path) else {
             continue;
         };
+        if let Some(track) = known
+            .get(&path)
+            .and_then(|track| reuse_track(track, &mut covers))
+        {
+            report.tracks.push(track);
+            continue;
+        }
         match read_track(&path, format, &mut covers) {
             Ok(track) => report.tracks.push(track),
             Err(err) => report.errors.push(ScanError {
@@ -177,6 +198,32 @@ fn format_for(path: &Path) -> Option<&'static str> {
         .find_map(|(ext, name)| (*ext == extension).then_some(*name))
 }
 
+/// The known record if the file on disk still matches it.
+fn reuse_track(known: &TrackRecord, covers: &mut CoverCache) -> Option<TrackRecord> {
+    let metadata = fs::metadata(&known.path).ok()?;
+    // A record without a timestamp is never trusted.
+    let modified = known.modified?;
+    if metadata.len() != known.size || modified_secs(&metadata) != Some(modified) {
+        return None;
+    }
+    let mut track = known.clone();
+    match covers.directory_cover(&known.path) {
+        // An embedded cover wins over the folder image: only a re-read can tell.
+        Some(hash) if track.cover_hash.as_ref().is_some_and(|old| *old != hash) => return None,
+        Some(hash) => track.cover_hash = Some(hash),
+        None => {}
+    }
+    Some(track)
+}
+
+fn modified_secs(metadata: &fs::Metadata) -> Option<u64> {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|age| age.as_secs())
+}
+
 fn read_track(
     path: &Path,
     format: &str,
@@ -202,11 +249,7 @@ fn read_track(
         duration: None,
         format: format.to_owned(),
         size: metadata.len(),
-        modified: metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|age| age.as_secs()),
+        modified: modified_secs(&metadata),
         rating: 0,
         cover_hash: None,
         rg_track_gain: None,

@@ -31,6 +31,7 @@ fn main() -> ExitCode {
             AudioCommand::PlayStream {
                 token,
                 url: url.to_owned(),
+                live: true,
             }
         }
         _ => AudioCommand::Play { token, path },

@@ -89,6 +89,12 @@ pub struct UiPreferences {
     /// `"dark"` 或 `"light"`；其它值按深色处理，`validate` 会归一化。
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// 高对比配色；与明暗主题正交。
+    #[serde(default)]
+    pub high_contrast: bool,
+    /// 把播放/上一首/下一首的主键加 Ctrl+Alt 注册为系统全局热键。
+    #[serde(default)]
+    pub global_hotkeys: bool,
     #[serde(default = "default_nav_width")]
     pub nav_width: f32,
     #[serde(default = "default_inspector_width")]
@@ -111,10 +117,10 @@ pub struct UiPreferences {
     /// 5 段增益（dB），频率顺序见设置界面：60/230/910/3600/14000 Hz。
     #[serde(default = "default_eq_gains")]
     pub eq_gains: [f32; 5],
-    /// 预留：下一 lane 接列配置。
+    /// 曲目列配置。
     #[serde(default)]
     pub columns: ColumnsPrefs,
-    /// 预留：下一 lane 接快捷键。
+    /// 快捷键绑定。
     #[serde(default)]
     pub shortcuts: ShortcutPrefs,
 }
@@ -187,6 +193,8 @@ impl Default for UiPreferences {
     fn default() -> Self {
         Self {
             theme: default_theme(),
+            high_contrast: false,
+            global_hotkeys: false,
             nav_width: default_nav_width(),
             inspector_width: default_inspector_width(),
             preset: LayoutPreset::default(),
@@ -241,22 +249,6 @@ impl UiPreferences {
 
     pub fn is_dark(&self) -> bool {
         self.theme != THEME_LIGHT
-    }
-
-    pub fn theme(&self) -> egui::Theme {
-        if self.is_dark() {
-            egui::Theme::Dark
-        } else {
-            egui::Theme::Light
-        }
-    }
-
-    pub fn set_theme(&mut self, theme: egui::Theme) {
-        self.theme = match theme {
-            egui::Theme::Dark => THEME_DARK,
-            egui::Theme::Light => THEME_LIGHT,
-        }
-        .to_owned();
     }
 }
 

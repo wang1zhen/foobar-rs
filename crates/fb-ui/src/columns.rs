@@ -3,13 +3,13 @@
 //! 纯逻辑：给一组列偏好和可用宽度，算出每列的位置；放不下时按优先级丢列，
 //! 保证标题列永远有位置、列之间不重叠。
 
+use crate::gpui_view::theme::SPACE_M;
 use crate::model::{RemoteTrackItem, TrackItem};
 use crate::prefs::ColumnPref;
-use crate::tokens::space;
 use fb_core::title_format::{self, FieldMap, FormatError};
 
 /// 列间距。
-pub const COLUMN_GAP: f32 = space::M;
+pub const COLUMN_GAP: f32 = SPACE_M;
 pub const MIN_TITLE_WIDTH: f32 = 40.0;
 pub const MIN_COLUMN_WIDTH: f32 = 24.0;
 pub const MAX_COLUMN_WIDTH: f32 = 480.0;

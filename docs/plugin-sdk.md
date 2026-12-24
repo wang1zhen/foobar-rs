@@ -2,7 +2,7 @@
 
 foobar-rs 只用 WASM 作为第三方扩展机制：不加载原生 DLL，不提供原版 foobar2000 插件 ABI。本文描述当前已实现的 **实验性 API v0.1**，1.0 前允许破坏性变更。
 
-> 当前边界：manifest 命令/面板/导入器/远程源声明、命令执行、面板正文声明、导入器与远程源宿主 ABI、资源限制和权限校验。远程源接入应用 UI、设置 API、DSP/可视化、网络代理/TLS 策略和插件签名都**尚未实现**，不要在插件里依赖它们。
+> 当前边界：manifest 命令/面板/导入器/远程源声明、命令执行、面板正文声明、导入器与远程源宿主 ABI、资源限制和权限校验。设置 API、DSP/可视化、网络代理/TLS 策略和插件签名都**尚未实现**，不要在插件里依赖它们。
 
 ## 插件目录布局
 
@@ -120,7 +120,7 @@ host.http_get(url_ptr: i32, url_len: i32, buf_ptr: i32, buf_cap: i32) -> i32
 
 ## 面板
 
-面板目前是**声明式**的：manifest 提供 `id`、`title`、纯文本 `text` 和可引用命令 id 列表 `commands`。宿主负责布局、主题、字体、无障碍和按钮渲染；插件不能提交 egui/Rust 对象、HTML 或自定义绘制代码。面板 GUI 渲染由宿主 UI 决定，插件只声明内容。
+面板目前是**声明式**的：manifest 提供 `id`、`title`、纯文本 `text` 和可引用命令 id 列表 `commands`。宿主负责布局、主题、字体、无障碍和按钮渲染；插件不能提交 Rust 对象、HTML 或自定义绘制代码。面板 GUI 渲染由宿主 UI 决定，插件只声明内容。
 
 ## 导入器 ABI（实验）
 
@@ -139,7 +139,7 @@ host.http_get(url_ptr: i32, url_len: i32, buf_ptr: i32, buf_cap: i32) -> i32
 
 - `extensions` 在反序列化时 trim 并转小写，不能为空、不能以 `.` 开头；导入器 id 与命令/面板一样不能重复。
 - 非空 `importers` 强制要求 `read_files` 权限，否则 manifest 校验失败。
-- 当前只是宿主层 ABI spike：应用还没有把导入器接到“导入文件”流程或 UI，也没有 `network_access`/远程源实现。
+- 应用在“来源 → 插件”为导入器提供“导入…”按钮：用户选文件，返回的路径与媒体库匹配后生成播放列表。
 
 guest 必须导出：
 
@@ -163,8 +163,8 @@ host.read_file(path_ptr, path_len, buf_ptr, buf_cap) -> i32
 ```
 
 - 路径从 guest memory 读取，必须是 UTF-8；指针/长度越界返回负错误码。
-- 没有 `read_files` 返回 `-1`；文件超过 10 MiB 返回 `-3`；guest 缓冲不够返回 `-4`；路径非法/越界返回 `-2`；打开或读取失败返回 `-5`；成功返回写入字节数。
-- 当前没有目录 allowlist：`read_files` 等价于“可读宿主进程有权读取的任意文件”。这是实验性 ABI，接入正式导入流程前需要收紧路径策略。
+- 没有 `read_files`、当前不在 `fb_import` 调用中，或目标不在所选文件的目录（含子目录）内，都返回 `-1`；文件超过 10 MiB 返回 `-3`；guest 缓冲不够返回 `-4`；路径非法/越界返回 `-2`；打开或读取失败返回 `-5`；成功返回写入字节数。
+- 可读范围是用户为本次导入选择的文件所在目录；`..` 和符号链接会先解析再检查，不能借此读到目录外。
 
 ## 远程源 ABI（实验）
 
@@ -240,7 +240,7 @@ host.http_get(url_ptr, url_len, buf_ptr, buf_cap) -> i32
 - 表：最多 1 个 table，单表最多 4096 个元素。
 - 实例：每个 Store 最多 1 个实例。
 - 导入器/远程源：输入/输出 JSON 各最多 1 MiB；`host.read_file` 单文件最多 10 MiB；`host.http_get` 响应最多 1 MiB，连接超时 15 秒、总超时 20 秒；缓冲必须落在 guest memory 内。
-- 插件 trap/坏模块/缺导出只让当前调用失败，不影响播放或主界面；目前没有墙钟超时（epoch deadline），只有 fuel 配额。
+- 插件 trap/坏模块/缺导出只让当前调用失败，不影响播放或主界面；墙钟时限默认 30 秒，每条命令前重置；用尽后下一次宿主调用会 trap，HTTP 超时也不会超过剩余时间。纯计算由 fuel 限制。
 
 ## Rust 插件模板
 
@@ -280,9 +280,9 @@ cp examples/plugins/template-rust/target/wasm32-unknown-unknown/release/template
 
 ## 当前未实现（不要依赖）
 
-- 通用文件/网络 capability 执行器与用户授权 UI；目前 `read_files` 仅用于导入器/`host.read_file`，`network_access` 仅用于远程源/`host.http_get`，没有目录 allowlist、DNS/IP 过滤、代理或 TLS 策略。
+- 通用文件/网络 capability 执行器与用户授权 UI；目前 `read_files` 仅用于导入器/`host.read_file`，`network_access` 仅用于远程源/`host.http_get`，没有 DNS/IP 过滤、代理或 TLS 策略。
 - 设置 API（settings DTO 存在，但插件设置读写和 UI 未接入）。
-- 远程源/导入器接入应用 UI 与播放流程；远程浏览、缓存、scrobble、元数据提供者等扩展点。
+- 插件远程源的缓存与 scrobble、元数据提供者等扩展点（浏览、搜索和播放已接入应用）。
 - DSP/可视化接入实时音频；见 [`dsp-wasm.md`](dsp-wasm.md)，目前只有可行性结论，不接入音频链。
-- 插件签名/信任链、插件市场、启用/禁用生命周期 UI（完整性哈希校验已支持，但它不是签名）。
+- 插件签名/信任链、插件市场（完整性哈希校验已支持，但它不是签名）。
 - 自定义 UI 绘制；面板只能是宿主渲染的声明式内容。

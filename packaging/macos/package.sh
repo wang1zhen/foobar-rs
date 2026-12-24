@@ -11,9 +11,11 @@ cd "$root"
 cargo build --release -p fb-app
 
 rm -rf "$app"
-mkdir -p "$contents/MacOS" "$contents/Resources"
+mkdir -p "$contents/MacOS" "$contents/Resources/assets/fonts"
 install -m755 target/release/fb-app "$contents/MacOS/fb-app"
 install -m644 assets/icons/io.github.wang1zhen.foobar-rs.svg "$contents/Resources/io.github.wang1zhen.foobar-rs.svg"
+install -m644 LICENSE THIRD_PARTY.md "$contents/Resources/"
+install -m644 assets/fonts/OFL-*.txt "$contents/Resources/assets/fonts/"
 
 cat > "$contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

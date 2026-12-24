@@ -12,9 +12,11 @@ cd "$root"
 cargo build --release -p fb-app
 
 rm -rf "$stage"
-mkdir -p "$stage/assets/icons" "$stage/assets/linux"
+mkdir -p "$stage/assets/icons" "$stage/assets/linux" "$stage/assets/fonts"
 install -m755 target/release/fb-app "$stage/fb-app"
-install -m644 README.md LICENSE "$stage/"
+install -m644 README.md LICENSE THIRD_PARTY.md "$stage/"
+# 字体编进了二进制，OFL 要求随包附上许可原文；各平台的包都保持这个相对路径。
+install -m644 assets/fonts/OFL-*.txt "$stage/assets/fonts/"
 install -m644 assets/icons/io.github.wang1zhen.foobar-rs.svg assets/icons/io.github.wang1zhen.foobar-rs.png "$stage/assets/icons/"
 install -m644 assets/linux/io.github.wang1zhen.foobar-rs.appdata.xml "$stage/assets/linux/"
 install -m644 assets/linux/io.github.wang1zhen.foobar-rs.desktop "$stage/io.github.wang1zhen.foobar-rs.desktop"
@@ -43,7 +45,7 @@ mkdir -p "$debroot/usr/bin" \
          "$debroot/usr/share/icons/hicolor/scalable/apps" \
          "$debroot/usr/share/icons/hicolor/256x256/apps" \
          "$debroot/usr/share/metainfo" \
-         "$debroot/usr/share/doc/foobar-rs" \
+         "$debroot/usr/share/doc/foobar-rs/assets/fonts" \
          "$debctl" "$debwork"
 
 install -m755 target/release/fb-app "$debroot/usr/bin/fb-app"
@@ -58,7 +60,8 @@ install -m644 assets/linux/io.github.wang1zhen.foobar-rs.appdata.xml \
     "$debroot/usr/share/metainfo/io.github.wang1zhen.foobar-rs.appdata.xml"
 install -m644 README.md "$debroot/usr/share/doc/foobar-rs/README"
 install -m644 LICENSE "$debroot/usr/share/doc/foobar-rs/LICENSE"
-install -m644 THIRD_PARTY.md "$debroot/usr/share/doc/foobar-rs/THIRD_PARTY"
+install -m644 THIRD_PARTY.md "$debroot/usr/share/doc/foobar-rs/THIRD_PARTY.md"
+install -m644 assets/fonts/OFL-*.txt "$debroot/usr/share/doc/foobar-rs/assets/fonts/"
 # 仓库没有 CHANGELOG，按版本生成最小 Debian changelog。
 cat > "$debroot/usr/share/doc/foobar-rs/changelog" <<EOF
 foobar-rs ($version) unstable; urgency=medium
@@ -69,9 +72,9 @@ foobar-rs ($version) unstable; urgency=medium
 EOF
 gzip -9n "$debroot/usr/share/doc/foobar-rs/changelog"
 
-# x11/wayland 后端由 winit 运行时 dlopen，ldd 看不到；以下依赖需在目标发行版上核对。
+# Wayland、EGL、Vulkan、D-Bus 由程序运行时 dlopen，ldd 看不到，因此手工列出。
 # Ubuntu 24.04 起 libasound2 改名为 libasound2t64，用 alternatives 兼容。
-depends="libasound2 | libasound2t64, libxkbcommon0, libwayland-client0 | libx11-6, libxcursor1, libxrandr2, libxi6, libxcb1, libgl1"
+depends="libasound2 | libasound2t64, libxkbcommon0, libxkbcommon-x11-0, libxcb1, libwayland-client0, libegl1, libdbus-1-3, libgcc-s1, libc6"
 cat > "$debctl/control" <<EOF
 Package: foobar-rs
 Version: $version
@@ -81,8 +84,9 @@ Installed-Size: $(du -sk --apparent-size "$debroot" | cut -f1)
 Section: sound
 Priority: optional
 Depends: $depends
+Recommends: libvulkan1, mesa-vulkan-drivers
 Description: foobar2000 风格音乐播放器
- foobar-rs 基于 Rust + egui，支持本地媒体库、播放列表、
+ foobar-rs 基于 Rust + GPUI，支持本地媒体库、播放列表、
  Navidrome 远程源和 WASM 插件。
 EOF
 # dpkg-deb 会自动生成 md5sums，手工构建时补上。
@@ -110,7 +114,9 @@ for path in ./usr/bin/fb-app \
             ./usr/share/metainfo/io.github.wang1zhen.foobar-rs.appdata.xml \
             ./usr/share/doc/foobar-rs/README \
             ./usr/share/doc/foobar-rs/LICENSE \
-            ./usr/share/doc/foobar-rs/THIRD_PARTY \
+            ./usr/share/doc/foobar-rs/THIRD_PARTY.md \
+            ./usr/share/doc/foobar-rs/assets/fonts/OFL-NotoSans.txt \
+            ./usr/share/doc/foobar-rs/assets/fonts/OFL-NotoSansCJK.txt \
             ./usr/share/doc/foobar-rs/changelog.gz; do
     grep -qx -- "$path" "$debwork/data.list" \
         || { echo "data.tar.gz 缺少 $path" >&2; exit 1; }

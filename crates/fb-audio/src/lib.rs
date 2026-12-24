@@ -19,10 +19,12 @@ use std::{
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 
 pub mod eq;
+pub mod growing;
 pub mod stream;
 pub mod worker;
 
 pub use eq::{EqSettings, EqSource};
+pub use growing::GrowingFile;
 pub use stream::{HttpStream, StreamError};
 
 #[derive(Debug, thiserror::Error)]

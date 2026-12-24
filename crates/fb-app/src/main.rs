@@ -4,10 +4,11 @@
 //! 本模块把动作落到 `fb-library` / `fb-core` / `fb-audio`，再每帧把状态推回界面。
 
 mod converter;
-mod gpui_preview;
-mod legacy_ui;
+mod credentials;
+mod hotkeys;
 mod plugin_worker;
 mod settings;
+mod shell;
 mod tray;
 
 use std::{
@@ -15,6 +16,7 @@ use std::{
     error::Error,
     fs,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
     sync::atomic::{AtomicBool, Ordering},
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -22,33 +24,40 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use credentials::{CredentialRequest, Login};
 use fb_audio::EqSettings;
 use fb_audio::worker::{AudioCommand, AudioEvent, AudioHandle, PlaybackToken};
 use fb_core::{
-    MediaLocation, PlaybackSnapshot, PlaybackState, PlaybackStatus as CoreStatus, Track, TrackId,
+    MediaLocation, PlaybackSnapshot, PlaybackState, PlaybackStatus as CoreStatus, RepeatMode,
+    Track, TrackId, Transfer,
 };
 use fb_library::{
     AlbumSummary, AutoPlaylist, Library, LibrarySnapshot, PlaylistSummary, ScanOptions, TagEdit,
-    TrackRecord, scan_dir_with_options,
+    TrackRecord, scan_dir_incremental,
 };
 use fb_remote::{
     Album as RemoteAlbum, Auth, NavidromeConfig, RemoteCommand, RemoteEvent, RemoteHandle,
     RemoteOperation, ServerInfo, Song as RemoteSong,
 };
 use fb_ui::{
-    AutoPlaylistItem, LibraryFolder, PlaybackStatus as UiStatus, PlaybackView, PlaylistItem,
-    PluginCommandItem, PluginImporterItem, PluginItem, PluginPanelItem, PluginSourceItem,
-    PluginSourceResultItem, PluginSourceTrackItem, RadioStationItem, RemoteAlbumItem,
-    RemoteTrackItem, RemoteView, SourceItem, SourceKind, TagEditItem, TrackItem, UiAction, UiModel,
-    UiPreferences, UiState, egui,
+    AutoPlaylistItem, CoverImage, LibraryFolder, PlaybackStatus as UiStatus, PlaybackView,
+    PlaylistItem, PluginCommandItem, PluginImporterItem, PluginItem, PluginPanelItem,
+    PluginSourceItem, PluginSourceResultItem, PluginSourceTrackItem, RadioStationItem,
+    RemoteAlbumItem, RemoteTrackItem, RemoteView, RepeatView, SourceItem, SourceKind, TagEditItem,
+    TrackItem, UiAction, UiModel, UiPreferences, UpNextItem,
 };
 use plugin_worker::{PluginEvent, PluginSummary, PluginWorker};
 use settings::{Dirs, Settings, valid_http_url};
 use souvlaki::{
-    MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
-    SeekDirection,
+    MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, SeekDirection,
 };
 
+/// 检查器“接下来播放”最多展示的曲目数。
+const UP_NEXT_LIMIT: usize = 5;
+/// 边下边播前先缓冲的字节数。
+const REMOTE_PREBUFFER: u64 = 512 * 1024;
+/// 启动时清理的 `.part` 至少要这么旧，避免删掉另一个实例正在写的文件。
+const STALE_PART_AGE: Duration = Duration::from_secs(60 * 60);
 /// 远程缓存上限；只按文件修改时间淘汰最旧的。
 const REMOTE_CACHE_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -73,6 +82,7 @@ struct PreferenceChange {
     changed: bool,
     replaygain: bool,
     eq: bool,
+    hotkeys: bool,
 }
 
 /// 等待 worker 返回的插件导入请求。
@@ -81,6 +91,54 @@ struct PendingPluginImport {
     request: u64,
     path: PathBuf,
 }
+
+/// 当前曲目正在进行的下载，用于边下边播。
+struct RemoteStream {
+    part: PathBuf,
+    path: PathBuf,
+    transfer: Arc<Transfer>,
+    state: StreamState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamState {
+    /// 还没攒够预缓冲。
+    Buffering,
+    /// 已交给音频线程播放。
+    Playing,
+    /// 该文件不能边下边播，等下载完成。
+    WaitForFile,
+}
+
+/// 音频线程正在读取的未完成文件；下载结束后仍保留到换源为止。
+struct GrowingPlayback {
+    token: PlaybackToken,
+    id: String,
+    transfer: Arc<Transfer>,
+}
+
+/// 文件对话框选完之后要做的事。
+enum DialogPurpose {
+    AddFolder,
+    /// 被替换目录的原路径。
+    ReplaceFolder(String),
+    /// 专辑 key。
+    ConvertAlbum(String),
+    ImportPlaylist,
+    ExportPlaylist(i64),
+    PluginImport {
+        plugin: String,
+        importer: String,
+    },
+}
+
+/// 封面线程发回的一张图；`Err` 表示读库失败。
+type DecodedCover = Result<(String, Arc<CoverImage>), String>;
+
+type PendingDialog = (
+    DialogPurpose,
+    Pin<Box<dyn Future<Output = Option<rfd::FileHandle>>>>,
+);
 
 struct PendingPluginSource {
     plugin: String,
@@ -91,7 +149,7 @@ struct PendingPluginSource {
 struct App {
     library: Library,
     snapshot: LibrarySnapshot,
-    cover_cache: HashMap<String, Arc<egui::ColorImage>>,
+    cover_cache: HashMap<String, Arc<CoverImage>>,
     /// 送给界面的模型；静态部分只在 snapshot/covers 变化时重建。
     model: UiModel,
     /// `model` 静态部分对应的 snapshot 版本。
@@ -107,12 +165,20 @@ struct App {
     remote_session: u64,
     remote_server_key: Option<String>,
     remote_plaintext_warning: Option<String>,
+    /// 等连接成功后存入钥匙串的凭据。
+    remote_login: Option<Login>,
+    credential_requests: Vec<CredentialRequest>,
+    hotkeys: Option<hotkeys::Hotkeys>,
     remote_cache_dir: PathBuf,
     remote_cache: HashMap<String, PathBuf>,
     remote_tracks: HashMap<String, RemoteTrackItem>,
     download_seq: u64,
     remote_downloading: Option<String>,
     remote_download_request: u64,
+    remote_stream: Option<RemoteStream>,
+    growing: Option<GrowingPlayback>,
+    /// 已请求过的远程封面 id，断开时一并清出封面缓存。
+    remote_covers: HashSet<String>,
     remote_now_playing: Option<String>,
     remote_scrobbled: HashSet<String>,
     scrobble_seq: u64,
@@ -138,9 +204,11 @@ struct App {
     settings_path: PathBuf,
     db_path: PathBuf,
     scan_rx: Option<Receiver<ScanOutcome>>,
+    cover_rx: Option<Receiver<DecodedCover>>,
     convert_rx: Option<Receiver<converter::BatchReport>>,
+    dialog: Option<PendingDialog>,
     status: Option<String>,
-    /// 最近一次真正尝试持久化设置是否失败；独立于 status，供 GPUI 告警复用。
+    /// 最近一次真正尝试持久化设置是否失败；独立于 status。
     settings_save_failed: bool,
 }
 
@@ -157,12 +225,15 @@ impl App {
 
         let mut playback = PlaybackState::new();
         playback.set_volume(settings.volume);
+        playback.set_repeat(settings.repeat);
+        playback.set_shuffle(settings.shuffle);
 
         let mut notes: Vec<String> = warning.into_iter().collect();
         let remote_cache_dir = dirs.data.join("cache").join("remote");
         if let Err(err) = fs::create_dir_all(&remote_cache_dir) {
             notes.push(format!("远程缓存目录不可用：{err}"));
         }
+        remove_stale_parts(&remote_cache_dir, SystemTime::now());
         let plugins_dir = dirs.data.join("plugins");
         if let Err(err) = fs::create_dir_all(&plugins_dir) {
             notes.push(format!("插件目录不可用：{err}"));
@@ -201,12 +272,18 @@ impl App {
             remote_session: 0,
             remote_server_key: None,
             remote_plaintext_warning: None,
+            remote_login: None,
+            credential_requests: Vec::new(),
+            hotkeys: None,
             remote_cache_dir,
             remote_cache: HashMap::new(),
             remote_tracks: HashMap::new(),
             download_seq: 0,
             remote_downloading: None,
             remote_download_request: 0,
+            remote_stream: None,
+            growing: None,
+            remote_covers: HashSet::new(),
             remote_now_playing: None,
             remote_scrobbled: HashSet::new(),
             scrobble_seq: 0,
@@ -232,7 +309,9 @@ impl App {
             settings_path,
             db_path,
             scan_rx: None,
+            cover_rx: None,
             convert_rx: None,
+            dialog: None,
             status: (!notes.is_empty()).then(|| notes.join("；")),
             settings_save_failed: false,
         };
@@ -251,6 +330,10 @@ impl App {
             self.start_scan_all();
         }
         self.reload_plugins();
+        if let Some(server) = self.settings.remote_server.clone() {
+            self.credential_requests
+                .push(CredentialRequest::Load { server });
+        }
     }
 
     /// 向已有状态行追加一条降级提示，保持和构造期提示相同的拼接方式。
@@ -264,7 +347,7 @@ impl App {
         }
     }
 
-    /// 接入系统媒体控制（仅 legacy 壳调用；GPUI 预览明确不注册）。
+    /// 接入系统媒体控制；窗口创建成功后调用。
     fn attach_media_controls(
         &mut self,
         result: Result<(MediaControls, Receiver<MediaControlEvent>), String>,
@@ -278,17 +361,15 @@ impl App {
         }
     }
 
-    /// 接入系统托盘（仅 legacy 壳调用）。
+    /// 接入系统托盘；窗口创建成功后调用。
     fn attach_tray(&mut self) {
-        if tray::SUPPORTED {
-            let (sender, receiver) = mpsc::channel();
-            match tray::spawn(sender) {
-                Ok(handle) => {
-                    self.tray_handle = Some(handle);
-                    self.tray_rx = Some(receiver);
-                }
-                Err(_) => self.note("系统托盘不可用"),
+        let (sender, receiver) = mpsc::channel();
+        match tray::spawn(sender, app_icon()) {
+            Ok(handle) => {
+                self.tray_handle = Some(handle);
+                self.tray_rx = Some(receiver);
             }
+            Err(_) => self.note("系统托盘不可用"),
         }
     }
 
@@ -304,8 +385,7 @@ impl App {
             .audio
             .as_ref()
             .map_or_else(|| self.playback.position(), AudioHandle::position);
-        self.model.playback =
-            playback_view(&self.playback.snapshot(), &self.snapshot.tracks, position);
+        self.model.playback = playback_view(&self.playback, &self.snapshot.tracks, position);
         self.model.remote = self.remote_view.clone();
         self.model.plugin_source_results = self.plugin_source_results.clone();
         let sources = self.sources();
@@ -374,6 +454,8 @@ impl App {
             UiAction::Next => self.next_track(),
             UiAction::Previous => self.previous_track(),
             UiAction::Stop => self.stop(),
+            UiAction::CycleRepeat => self.cycle_repeat(),
+            UiAction::ToggleShuffle => self.toggle_shuffle(),
             UiAction::Seek(fraction) => self.seek(fraction),
             UiAction::SetVolume(volume) => self.set_volume(volume),
             UiAction::CreatePlaylist => self.create_playlist(),
@@ -400,7 +482,15 @@ impl App {
                 username,
                 password,
                 api_key,
-            } => self.connect_remote(&url, &username, &password, &api_key),
+                remember,
+            } => {
+                let login = Login {
+                    username,
+                    password,
+                    api_key,
+                };
+                self.connect_remote(&url, login, remember);
+            }
             UiAction::DisconnectRemote => self.disconnect_remote(),
             UiAction::RemoteSearch(query) => self.remote_search(&query),
             UiAction::OpenRemoteAlbum(id) => self.open_remote_album(&id),
@@ -414,9 +504,11 @@ impl App {
             UiAction::RunPluginImport { plugin, importer } => {
                 self.run_plugin_import(&plugin, &importer)
             }
-            UiAction::RunPluginSource { plugin, source } => {
-                self.run_plugin_source(&plugin, &source)
-            }
+            UiAction::RunPluginSource {
+                plugin,
+                source,
+                query,
+            } => self.run_plugin_source(&plugin, &source, &query),
             UiAction::PlayPluginSourceTrack {
                 plugin,
                 source,
@@ -451,6 +543,8 @@ impl App {
         let change = PreferenceChange {
             changed: prefs != self.settings.ui,
             replaygain: prefs.replaygain != self.settings.ui.replaygain,
+            hotkeys: prefs.global_hotkeys != self.settings.ui.global_hotkeys
+                || prefs.shortcuts != self.settings.ui.shortcuts,
             eq: prefs.eq_enabled != self.settings.ui.eq_enabled
                 || prefs.eq_gains != self.settings.ui.eq_gains,
         };
@@ -460,7 +554,7 @@ impl App {
         change
     }
 
-    /// GPUI 预览的显式提交：应用音量/EQ 并总是尝试落盘；同值提交也重试，
+    /// 界面偏好的显式提交：应用音量/EQ 并总是尝试落盘；同值提交也重试，
     /// 方便上次写盘失败后用户再点一次即可恢复。结果记录在共享
     /// `settings_save_failed`，不写状态行。
     fn commit_ui_preferences(&mut self, prefs: UiPreferences) -> bool {
@@ -470,6 +564,9 @@ impl App {
         }
         if change.eq {
             self.send_eq();
+        }
+        if change.hotkeys {
+            self.sync_hotkeys();
         }
         self.persist_settings().is_ok()
     }
@@ -497,14 +594,56 @@ impl App {
         }
     }
 
-    fn add_library_folder(&mut self) {
-        let Some(path) = rfd::FileDialog::new().pick_folder() else {
-            return;
-        };
-        let path = path.display().to_string();
-        if path.trim().is_empty() {
+    /// 打开系统文件对话框；结果由 [`Self::poll_dialog`] 在后续 tick 里处理，
+    /// 选择期间界面与播放照常运行。同一时间只允许一个。
+    fn open_dialog(
+        &mut self,
+        purpose: DialogPurpose,
+        dialog: impl Future<Output = Option<rfd::FileHandle>> + 'static,
+    ) {
+        if self.dialog.is_some() {
+            self.status = Some("已有一个文件对话框打开".into());
             return;
         }
+        self.dialog = Some((purpose, Box::pin(dialog)));
+    }
+
+    fn poll_dialog(&mut self) {
+        let Some((_, dialog)) = &mut self.dialog else {
+            return;
+        };
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let std::task::Poll::Ready(file) = dialog.as_mut().poll(&mut context) else {
+            return;
+        };
+        let Some((purpose, _)) = self.dialog.take() else {
+            return;
+        };
+        // 用户取消。
+        let Some(path) = file.map(|file| file.path().to_path_buf()) else {
+            return;
+        };
+        match purpose {
+            DialogPurpose::AddFolder => self.library_folder_picked(&path),
+            DialogPurpose::ReplaceFolder(old) => self.replacement_folder_picked(&old, &path),
+            DialogPurpose::ConvertAlbum(key) => self.convert_folder_picked(&key, path),
+            DialogPurpose::ImportPlaylist => self.import_playlist_file(&path),
+            DialogPurpose::ExportPlaylist(id) => self.export_playlist_file(id, &path),
+            DialogPurpose::PluginImport { plugin, importer } => {
+                self.plugin_import_file(&plugin, &importer, path);
+            }
+        }
+    }
+
+    fn add_library_folder(&mut self) {
+        self.open_dialog(
+            DialogPurpose::AddFolder,
+            rfd::AsyncFileDialog::new().pick_folder(),
+        );
+    }
+
+    fn library_folder_picked(&mut self, path: &Path) {
+        let path = path.display().to_string();
         self.settings.folders.push(LibraryFolder {
             path: path.clone(),
             recursive: true,
@@ -516,13 +655,24 @@ impl App {
     }
 
     fn browse_library_folder(&mut self, index: usize) {
-        if index >= self.settings.folders.len() {
+        let Some(folder) = self.settings.folders.get(index) else {
             self.status = Some("目录索引无效".into());
             return;
-        }
-        let Some(path) = rfd::FileDialog::new().pick_folder() else {
-            return;
         };
+        self.open_dialog(
+            DialogPurpose::ReplaceFolder(folder.path.clone()),
+            rfd::AsyncFileDialog::new().pick_folder(),
+        );
+    }
+
+    /// 按打开对话框时的原路径定位，期间目录增删不会改错条目。
+    fn replacement_folder_picked(&mut self, old: &str, path: &Path) {
+        let index = self
+            .settings
+            .folders
+            .iter()
+            .position(|folder| folder.path == old)
+            .unwrap_or(usize::MAX);
         let path = path.display().to_string();
         if !set_folder_path(&mut self.settings.folders, index, path.clone()) {
             self.status = Some("目录索引无效".into());
@@ -569,8 +719,15 @@ impl App {
                 let mut errors = invalid_errors;
                 let result: Result<LibrarySnapshot, String> = (|| {
                     let mut library = Library::open(&db_path).map_err(|err| err.to_string())?;
+                    let known: HashMap<PathBuf, TrackRecord> = library
+                        .snapshot()
+                        .map_err(|err| err.to_string())?
+                        .tracks
+                        .into_iter()
+                        .map(|track| (track.path.clone(), track))
+                        .collect();
                     for (root, options) in jobs {
-                        let report = scan_dir_with_options(&root, &options);
+                        let report = scan_dir_incremental(&root, &options, &known);
                         scanned += report.tracks.len();
                         errors += report.errors.len();
                         library
@@ -699,10 +856,7 @@ impl App {
                 self.send_audio(AudioCommand::Pause);
             }
             CoreStatus::Paused => {
-                if is_downloading_current(
-                    self.remote_downloading.as_deref(),
-                    self.current_track_id(),
-                ) {
+                if self.buffering_current() {
                     self.status = Some("正在缓存远程曲目，请稍候".into());
                     return;
                 }
@@ -713,14 +867,20 @@ impl App {
         }
     }
 
+    /// 当前远程曲目还在等数据，没有任何声音可播。
+    fn buffering_current(&self) -> bool {
+        is_downloading_current(self.remote_downloading.as_deref(), self.current_track_id())
+            && self
+                .remote_stream
+                .as_ref()
+                .is_none_or(|stream| stream.state != StreamState::Playing)
+    }
+
     fn media_play(&mut self) {
         match media_play_intent(self.playback.status()) {
             MediaPlayIntent::Noop => {}
             MediaPlayIntent::Resume => {
-                if is_downloading_current(
-                    self.remote_downloading.as_deref(),
-                    self.current_track_id(),
-                ) {
+                if self.buffering_current() {
                     self.status = Some("正在缓存远程曲目，请稍候".into());
                     return;
                 }
@@ -739,7 +899,7 @@ impl App {
     }
 
     fn start_stopped(&mut self) {
-        if is_downloading_current(self.remote_downloading.as_deref(), self.current_track_id()) {
+        if self.buffering_current() {
             self.status = Some("正在缓存远程曲目，请稍候".into());
             return;
         }
@@ -818,6 +978,35 @@ impl App {
         self.send_audio(AudioCommand::Seek(target));
     }
 
+    fn cycle_repeat(&mut self) {
+        let (repeat, note) = match self.settings.repeat {
+            RepeatMode::Off => (RepeatMode::All, "循环播放队列"),
+            RepeatMode::All => (RepeatMode::One, "单曲循环"),
+            RepeatMode::One => (RepeatMode::Off, "已关闭循环"),
+        };
+        self.playback.set_repeat(repeat);
+        self.settings.repeat = repeat;
+        if self.save_settings() {
+            self.status = Some(note.into());
+        }
+    }
+
+    fn toggle_shuffle(&mut self) {
+        let shuffle = !self.settings.shuffle;
+        self.playback.set_shuffle(shuffle);
+        self.settings.shuffle = shuffle;
+        if self.save_settings() {
+            self.status = Some(
+                if shuffle {
+                    "已开启随机播放"
+                } else {
+                    "已关闭随机播放"
+                }
+                .into(),
+            );
+        }
+    }
+
     fn set_volume(&mut self, volume: f32) {
         self.playback.set_volume(volume);
         let volume = self.playback.volume();
@@ -833,7 +1022,7 @@ impl App {
         self.send_audio(AudioCommand::SetEq(eq));
     }
 
-    fn current_replaygain(&self) -> Option<f32> {
+    fn current_replaygain(&self) -> Option<ReplayGain> {
         replaygain_for(
             &self.snapshot.tracks,
             self.current_track_id(),
@@ -842,7 +1031,6 @@ impl App {
     }
 
     /// UI 显示用户音量；实际输出按 ReplayGain 换算后只发给音频线程。
-    /// 峰值信息未用于归一化，只在最终结果上 clamp 防止削波。
     fn apply_effective_volume(&mut self) {
         if self.playback.queue().current_track().is_none() {
             return;
@@ -855,12 +1043,53 @@ impl App {
         self.send_audio(AudioCommand::SetVolume(volume));
     }
 
+    /// 标记 snapshot 已变化，并在后台线程解码缺失的封面，由
+    /// [`Self::poll_covers`] 分批收回。
     fn refresh_covers(&mut self) {
         self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
-        if let Err(err) =
-            load_cover_cache(&self.library, &self.snapshot.albums, &mut self.cover_cache)
-        {
-            self.status = Some(format!("读取封面失败：{err}"));
+        let missing = missing_covers(&self.snapshot.albums, &self.cover_cache);
+        if missing.is_empty() {
+            return;
+        }
+        let db_path = self.db_path.clone();
+        let (tx, rx) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("fb-covers".into())
+            .spawn(move || {
+                // 新一轮刷新会丢掉旧 receiver，发送失败即停止旧任务。
+                let result = decode_covers(&db_path, missing, |hash, image| {
+                    tx.send(Ok((hash, image))).is_ok()
+                });
+                if let Err(err) = result {
+                    let _ = tx.send(Err(err));
+                }
+            });
+        match spawned {
+            Ok(_) => self.cover_rx = Some(rx),
+            Err(err) => self.status = Some(format!("无法启动封面线程：{err}")),
+        }
+    }
+
+    fn poll_covers(&mut self) {
+        let Some(rx) = &self.cover_rx else {
+            return;
+        };
+        let before = self.cover_cache.len();
+        let done = loop {
+            match rx.try_recv() {
+                Ok(Ok((hash, image))) => {
+                    self.cover_cache.insert(hash, image);
+                }
+                Ok(Err(err)) => self.status = Some(format!("读取封面失败：{err}")),
+                Err(TryRecvError::Empty) => break false,
+                Err(TryRecvError::Disconnected) => break true,
+            }
+        };
+        if done {
+            self.cover_rx = None;
+        }
+        if self.cover_cache.len() != before {
+            self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
         }
     }
 
@@ -921,7 +1150,7 @@ impl App {
             MediaLocation::Remote { url } => {
                 if valid_http_url(&url) {
                     self.clear_download();
-                    self.play_stream(url);
+                    self.play_stream(url, is_radio_track(&track.id));
                 } else {
                     self.start_remote_current(&track_id);
                 }
@@ -937,12 +1166,72 @@ impl App {
         self.send_audio(AudioCommand::Play { token, path });
     }
 
-    fn play_stream(&mut self, url: String) {
+    fn play_stream(&mut self, url: String, live: bool) {
         self.audio_token = self.audio_token.wrapping_add(1);
         let token = PlaybackToken(self.audio_token);
         self.expected_audio = Some(token);
         self.apply_effective_volume();
-        self.send_audio(AudioCommand::PlayStream { token, url });
+        self.send_audio(AudioCommand::PlayStream { token, url, live });
+    }
+
+    /// 预缓冲够了就开始边下边播；整首已完成时交给下载完成事件处理。
+    fn start_growing_playback(&mut self) {
+        if !self.buffering_current() {
+            return;
+        }
+        let (Some(id), Some(stream)) = (
+            self.current_track_id().map(str::to_owned),
+            &mut self.remote_stream,
+        ) else {
+            return;
+        };
+        if stream.state != StreamState::Buffering
+            || stream.transfer.written() < REMOTE_PREBUFFER
+            || stream.transfer.is_complete()
+        {
+            return;
+        }
+        stream.state = StreamState::Playing;
+        let (part, path) = (stream.part.clone(), stream.path.clone());
+        let transfer = Arc::clone(&stream.transfer);
+        self.audio_token = self.audio_token.wrapping_add(1);
+        let token = PlaybackToken(self.audio_token);
+        self.expected_audio = Some(token);
+        self.growing = Some(GrowingPlayback {
+            token,
+            id,
+            transfer: Arc::clone(&transfer),
+        });
+        self.playback.resume();
+        self.apply_effective_volume();
+        self.send_audio(AudioCommand::PlayGrowing {
+            token,
+            part,
+            path,
+            transfer,
+        });
+    }
+
+    /// 边下边播打不开或中途解码失败：退回“下载完再播”。返回是否已处理。
+    fn recover_growing(&mut self, token: PlaybackToken) -> bool {
+        let Some(growing) = self.growing.take_if(|growing| growing.token == token) else {
+            return false;
+        };
+        if let Some(path) = self.remote_cache.get(&growing.id).cloned() {
+            self.play_path(path);
+            return true;
+        }
+        if let Some(stream) = &mut self.remote_stream
+            && self.remote_downloading.as_deref() == Some(growing.id.as_str())
+            && !growing.transfer.is_failed()
+        {
+            stream.state = StreamState::WaitForFile;
+            self.playback.pause();
+            self.stop_audio();
+            self.status = Some("该曲目需要下载完再播放，正在缓存…".into());
+            return true;
+        }
+        false
     }
 
     fn invalidate_audio(&mut self) {
@@ -955,9 +1244,15 @@ impl App {
         self.invalidate_audio();
     }
 
+    /// 放弃当前下载；仍在进行时通知远程线程取消并删除临时文件。
     fn clear_download(&mut self) {
-        self.remote_downloading = None;
+        if self.remote_downloading.take().is_some()
+            && let Some(remote) = &self.remote
+        {
+            remote.send(RemoteCommand::CancelDownloads);
+        }
         self.remote_download_request = 0;
+        self.remote_stream = None;
     }
 
     fn next_scrobble_request(&mut self) -> u64 {
@@ -1004,6 +1299,7 @@ impl App {
             return;
         }
 
+        self.clear_download();
         self.playback.pause();
         self.download_seq = self.download_seq.wrapping_add(1);
         let request = self.download_seq;
@@ -1012,12 +1308,20 @@ impl App {
         self.status = Some("正在缓存远程曲目…".into());
         // 缓冲期间停掉上一个源，并让旧音频事件失效。
         self.stop_audio();
+        let transfer = Arc::new(Transfer::default());
+        self.remote_stream = Some(RemoteStream {
+            part: fb_remote::part_path(&cache_path),
+            path: cache_path.clone(),
+            transfer: Arc::clone(&transfer),
+            state: StreamState::Buffering,
+        });
         self.send_remote(RemoteCommand::Download {
             session: self.remote_session,
             request,
             id: id.to_owned(),
             dest: cache_path,
             format: None,
+            progress: transfer,
         });
     }
 
@@ -1154,8 +1458,19 @@ impl App {
                     self.status = Some("正在播放".into());
                 }
             }
-            AudioEvent::Ended { .. } => {
+            AudioEvent::Reconnecting { attempt, limit, .. } => {
+                self.status = Some(format!("电台连接中断，正在重连（{attempt}/{limit}）…"));
+            }
+            AudioEvent::Ended { token } => {
                 self.expected_audio = None;
+                // 下载失败会让读取提前结束；由远程错误事件停止并说明原因，不跳下一首。
+                if self
+                    .growing
+                    .as_ref()
+                    .is_some_and(|growing| growing.token == token && growing.transfer.is_failed())
+                {
+                    return;
+                }
                 if self.playback.on_ended().is_some() {
                     self.play_current();
                 } else {
@@ -1164,7 +1479,10 @@ impl App {
                     self.status = Some("播放队列已结束".into());
                 }
             }
-            AudioEvent::Error { message, .. } => {
+            AudioEvent::Error { token, message } => {
+                if self.recover_growing(token) {
+                    return;
+                }
                 self.playback.stop();
                 self.stop_audio();
                 self.clear_remote_now_playing();
@@ -1488,8 +1806,7 @@ impl App {
             self.status = Some("已有转换任务正在进行".into());
             return;
         }
-        let selected = album_tracks(&self.snapshot.tracks, key);
-        if selected.is_empty() {
+        if album_tracks(&self.snapshot.tracks, key).is_empty() {
             self.status = Some("专辑没有可转换的曲目".into());
             return;
         }
@@ -1497,11 +1814,18 @@ impl App {
             self.status = Some("未找到 ffmpeg（可设 FOOBAR_RS_FFMPEG）".into());
             return;
         }
+        self.open_dialog(
+            DialogPurpose::ConvertAlbum(key.to_owned()),
+            rfd::AsyncFileDialog::new().pick_folder(),
+        );
+    }
+
+    fn convert_folder_picked(&mut self, key: &str, out_dir: PathBuf) {
         let format = converter::ConvertFormat::parse(&self.settings.ui.convert_format);
-        let Some(out_dir) = rfd::FileDialog::new().pick_folder() else {
-            return;
-        };
-        let inputs: Vec<PathBuf> = selected.iter().map(|track| track.path.clone()).collect();
+        let inputs: Vec<PathBuf> = album_tracks(&self.snapshot.tracks, key)
+            .iter()
+            .map(|track| track.path.clone())
+            .collect();
         let count = inputs.len();
         let (tx, rx) = mpsc::channel();
         let spawned = thread::Builder::new()
@@ -1553,14 +1877,17 @@ impl App {
     }
 
     fn import_playlist(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("M3U 播放列表", &["m3u", "m3u8"])
-            .pick_file()
-        else {
-            return;
-        };
-        let name = playlist_name_from_path(&path);
-        match self.library.import_m3u(&path, &name) {
+        self.open_dialog(
+            DialogPurpose::ImportPlaylist,
+            rfd::AsyncFileDialog::new()
+                .add_filter("M3U 播放列表", &["m3u", "m3u8"])
+                .pick_file(),
+        );
+    }
+
+    fn import_playlist_file(&mut self, path: &Path) {
+        let name = playlist_name_from_path(path);
+        match self.library.import_m3u(path, &name) {
             Ok(report) => {
                 // reload 会同时刷新封面缓存。
                 self.reload_snapshot();
@@ -1581,14 +1908,17 @@ impl App {
             return;
         };
         let file_name = export_file_name(&playlist.name);
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("M3U8 播放列表", &["m3u8"])
-            .set_file_name(&file_name)
-            .save_file()
-        else {
-            return;
-        };
-        match self.library.export_m3u(id, &path) {
+        self.open_dialog(
+            DialogPurpose::ExportPlaylist(id),
+            rfd::AsyncFileDialog::new()
+                .add_filter("M3U8 播放列表", &["m3u8"])
+                .set_file_name(&file_name)
+                .save_file(),
+        );
+    }
+
+    fn export_playlist_file(&mut self, id: i64, path: &Path) {
+        match self.library.export_m3u(id, path) {
             Ok(count) => self.status = Some(export_playlist_status(count)),
             Err(err) => self.status = Some(format!("导出播放列表失败：{err}")),
         }
@@ -1839,20 +2169,34 @@ impl App {
             .map(|extension| extension.trim().trim_start_matches('.'))
             .filter(|extension| !extension.is_empty())
             .collect();
-        let mut dialog = rfd::FileDialog::new();
+        let mut dialog = rfd::AsyncFileDialog::new();
         if !extensions.is_empty() {
             dialog = dialog.add_filter(&importer.title, &extensions);
         }
-        let Some(path) = dialog.pick_file() else {
-            return;
-        };
+        self.open_dialog(
+            DialogPurpose::PluginImport {
+                plugin: plugin.to_owned(),
+                importer: importer.id,
+            },
+            dialog.pick_file(),
+        );
+    }
 
+    fn plugin_import_file(&mut self, plugin: &str, importer_id: &str, path: PathBuf) {
+        // 选文件期间插件可能被重载、禁用或已在执行别的命令。
+        let usable = self.plugin_summaries.iter().any(|summary| {
+            summary.manifest.id == plugin && summary.enabled && summary.error.is_none()
+        });
+        if !usable || !can_run(self.plugin_loading, self.plugin_busy) {
+            self.status = Some("插件状态已变化，请重新导入".into());
+            return;
+        }
         self.plugin_request_seq = self.plugin_request_seq.wrapping_add(1);
         let request = self.plugin_request_seq;
         let result = self.plugin_worker.as_ref().map(|worker| {
             worker.import(
                 plugin.to_owned(),
-                importer.id.clone(),
+                importer_id.to_owned(),
                 path.clone(),
                 request,
             )
@@ -1879,7 +2223,7 @@ impl App {
         }
     }
 
-    fn run_plugin_source(&mut self, plugin: &str, source_id: &str) {
+    fn run_plugin_source(&mut self, plugin: &str, source_id: &str, query: &str) {
         if !can_run(self.plugin_loading, self.plugin_busy) {
             self.status = Some(if self.plugin_loading {
                 "插件正在加载，请稍候".into()
@@ -1924,7 +2268,7 @@ impl App {
             worker.source_list(
                 plugin.to_owned(),
                 source_id.to_owned(),
-                String::new(),
+                query.trim().to_owned(),
                 request,
             )
         });
@@ -2079,6 +2423,31 @@ impl App {
         for event in events {
             self.handle_remote_event(event);
         }
+        self.start_growing_playback();
+    }
+
+    fn request_remote_covers(&mut self) {
+        let ids: Vec<String> = self
+            .remote_view
+            .albums
+            .iter()
+            .filter_map(|album| album.cover_art.clone())
+            .filter(|id| !id.is_empty() && self.remote_covers.insert(id.clone()))
+            .collect();
+        for id in ids {
+            self.send_remote(RemoteCommand::CoverArt {
+                session: self.remote_session,
+                id,
+            });
+        }
+    }
+
+    fn clear_remote_covers(&mut self) {
+        for id in self.remote_covers.drain() {
+            if self.cover_cache.remove(&id).is_some() {
+                self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
+            }
+        }
     }
 
     fn handle_remote_event(&mut self, event: RemoteEvent) {
@@ -2087,6 +2456,7 @@ impl App {
         }
         match event {
             RemoteEvent::Connected { server, .. } => {
+                self.settle_credentials();
                 self.remote_view.connected = true;
                 self.remote_view.loading = true;
                 self.remote_view.error = None;
@@ -2118,6 +2488,7 @@ impl App {
                 }
                 self.remote_view.has_more = has_more;
                 self.remote_view.loading = false;
+                self.request_remote_covers();
             }
             RemoteEvent::Search { albums, songs, .. } => {
                 self.remote_view.albums = albums.iter().map(remote_album_item).collect();
@@ -2125,6 +2496,13 @@ impl App {
                 self.remote_view.selected_album = None;
                 self.remote_view.has_more = false;
                 self.remote_view.loading = false;
+                self.request_remote_covers();
+            }
+            RemoteEvent::CoverArt { id, data, .. } => {
+                if let Some(image) = decode_cover(&data) {
+                    self.cover_cache.insert(id, Arc::new(image));
+                    self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
+                }
             }
             RemoteEvent::AlbumTracks {
                 album_id, songs, ..
@@ -2201,12 +2579,13 @@ impl App {
             &id,
             request,
         );
+        let streaming = matches && !self.buffering_current();
         if matches {
             self.clear_download();
         }
         // 旧 request 的成功结果只进缓存，不打断当前播放。
         self.remote_cache.insert(id.clone(), path.clone());
-        if matches && self.current_track_id() == Some(id.as_str()) {
+        if matches && !streaming && self.current_track_id() == Some(id.as_str()) {
             self.playback.resume();
             self.status = Some("正在播放（远程）".into());
             self.play_path(path);
@@ -2222,7 +2601,7 @@ impl App {
         }
     }
 
-    fn connect_remote(&mut self, url: &str, username: &str, password: &str, api_key: &str) {
+    fn connect_remote(&mut self, url: &str, login: Login, remember: bool) {
         let url = url.trim();
         if url.is_empty() {
             self.status = Some("请填写服务器地址".into());
@@ -2232,7 +2611,7 @@ impl App {
             self.status = Some("远程 worker 不可用".into());
             return;
         }
-        let auth = match choose_auth(api_key, username, password) {
+        let auth = match choose_auth(&login.api_key, &login.username, &login.password) {
             Ok(auth) => auth,
             Err(message) => {
                 self.status = Some(message.into());
@@ -2250,6 +2629,7 @@ impl App {
         self.remote_session = self.remote_session.wrapping_add(1);
         self.stop_remote_playback_if_current();
         self.reset_remote_playback_state();
+        self.clear_remote_covers();
         self.remote_tracks.clear();
         self.remote_cache.clear();
         self.remote_view = RemoteView {
@@ -2265,6 +2645,7 @@ impl App {
         if let Some(warning) = &self.remote_plaintext_warning {
             self.status = Some(warning.clone());
         }
+        self.remote_login = remember.then_some(login);
         self.send_remote(RemoteCommand::Connect {
             session: self.remote_session,
             url: config.server().as_str().to_owned(),
@@ -2272,12 +2653,87 @@ impl App {
         });
     }
 
+    /// 连接成功后才落实“记住凭据”的选择；没勾选则删除之前保存的。
+    fn settle_credentials(&mut self) {
+        let Some(server) = self.remote_server_key.clone() else {
+            return;
+        };
+        match self.remote_login.take() {
+            Some(login) => {
+                self.credential_requests
+                    .push(CredentialRequest::Save { server, login });
+            }
+            None => self.forget_credentials(),
+        }
+    }
+
+    fn forget_credentials(&mut self) {
+        if let Some(server) = self.settings.remote_server.take() {
+            self.save_settings();
+            self.credential_requests
+                .push(CredentialRequest::Forget { server });
+        }
+    }
+
+    /// 钥匙串确实写入后才记下服务器地址，下次启动据此自动连接。
+    fn credentials_saved(&mut self, server: String, result: Result<(), String>) {
+        match result {
+            Ok(()) => {
+                // 换服务器时一并清掉旧条目。
+                if self.settings.remote_server.as_ref() != Some(&server) {
+                    self.forget_credentials();
+                }
+                self.settings.remote_server = Some(server);
+                self.save_settings();
+            }
+            Err(err) => self.status = Some(format!("凭据未保存，系统钥匙串不可用：{err}")),
+        }
+    }
+
+    fn credentials_loaded(&mut self, server: &str, result: Result<Option<Vec<u8>>, String>) {
+        // 等待钥匙串解锁期间用户可能已手动连接。
+        if self.remote_server_key.is_some() {
+            return;
+        }
+        match result.map(|secret| secret.as_deref().and_then(Login::from_secret)) {
+            Ok(Some(login)) => self.connect_remote(server, login, true),
+            Ok(None) => self.status = Some("钥匙串里没有远程服务器凭据，请重新连接".into()),
+            Err(err) => self.status = Some(format!("无法读取系统钥匙串：{err}")),
+        }
+    }
+
+    /// 让全局热键与偏好一致；失败只提示，不影响界面快捷键。
+    fn sync_hotkeys(&mut self) {
+        // 先释放旧的，否则重新注册会和自己冲突。
+        self.hotkeys = None;
+        if self.settings.ui.global_hotkeys {
+            match hotkeys::Hotkeys::register(&self.settings.ui) {
+                Ok(hotkeys) => self.hotkeys = Some(hotkeys),
+                Err(err) => self.note(&format!("全局热键不可用：{err}")),
+            }
+        }
+    }
+
+    fn poll_hotkeys(&mut self) {
+        let actions = self
+            .hotkeys
+            .as_ref()
+            .map(hotkeys::Hotkeys::drain)
+            .unwrap_or_default();
+        for action in actions {
+            self.handle_action(action);
+        }
+    }
+
     fn disconnect_remote(&mut self) {
         self.remote_session = self.remote_session.wrapping_add(1);
         let had_worker = self.remote.is_some();
         self.send_remote(RemoteCommand::Disconnect);
+        self.remote_login = None;
+        self.forget_credentials();
         self.stop_remote_playback_if_current();
         clear_remote_view(&mut self.remote_view);
+        self.clear_remote_covers();
         self.remote_server_key = None;
         self.remote_plaintext_warning = None;
         self.remote_tracks.clear();
@@ -2365,22 +2821,11 @@ impl App {
 
 // ---- 纯函数：媒体库/播放状态 → 界面模型 ----
 
-/// 把自己的模型送进 UI，并收回 UI 里原有的模型；两份 generation 一起交换。
-fn exchange_model(
-    state: &mut UiState,
-    model: &mut UiModel,
-    model_generation: &mut u64,
-    state_model_generation: &mut u64,
-) {
-    *model = state.set_model(std::mem::take(model));
-    std::mem::swap(model_generation, state_model_generation);
-}
-
 /// 用 snapshot/covers 重建模型的静态部分，保留已有 Vec 容量避免每帧重新分配。
 fn rebuild_static_model(
     model: &mut UiModel,
     snapshot: &LibrarySnapshot,
-    covers: &HashMap<String, Arc<egui::ColorImage>>,
+    covers: &HashMap<String, Arc<CoverImage>>,
 ) {
     model.albums.clear();
     model.albums.extend(snapshot.albums.iter().map(album_item));
@@ -2432,32 +2877,41 @@ fn eq_settings_from_prefs(enabled: bool, gains: [f32; 5]) -> EqSettings {
     EqSettings { gains_db }
 }
 
-fn should_send_eq(dirty: bool, pointer_down: bool) -> bool {
-    dirty && !pointer_down
+/// 选中的 ReplayGain 增益及同一口径（曲目/专辑）的峰值。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ReplayGain {
+    gain_db: f32,
+    peak: Option<f32>,
 }
 
-fn effective_volume(user_volume: f32, gain_db: Option<f32>, enabled: bool) -> f32 {
+/// 用户音量乘 ReplayGain。结果不超过 1，也不超过 `1/peak`，保证峰值不削波。
+fn effective_volume(user_volume: f32, gain: Option<ReplayGain>, enabled: bool) -> f32 {
     let user = user_volume.clamp(0.0, 1.0);
-    if !enabled {
-        return user;
-    }
-    let Some(gain_db) = gain_db else {
+    let Some(gain) = gain.filter(|gain| enabled && !gain.gain_db.is_nan()) else {
         return user;
     };
-    if gain_db.is_nan() {
-        return user;
-    }
-    // 峰值（rg_*_peak）尚未参与归一化，只能在最终结果上 clamp 防削波。
-    (user * 10f32.powf(gain_db / 20.0)).clamp(0.0, 1.0)
+    let ceiling = gain
+        .peak
+        .filter(|peak| peak.is_finite() && *peak > 1.0)
+        .map_or(1.0, |peak| 1.0 / peak);
+    (user * 10f32.powf(gain.gain_db / 20.0)).clamp(0.0, ceiling)
 }
 
-fn replaygain_for(tracks: &[TrackRecord], track_id: Option<&str>, enabled: bool) -> Option<f32> {
+fn replaygain_for(
+    tracks: &[TrackRecord],
+    track_id: Option<&str>,
+    enabled: bool,
+) -> Option<ReplayGain> {
     if !enabled {
         return None;
     }
     let id = track_id?;
     let track = tracks.iter().find(|track| track.id.as_str() == id)?;
-    track.rg_track_gain.or(track.rg_album_gain)
+    let (gain_db, peak) = match track.rg_track_gain {
+        Some(gain) => (gain, track.rg_track_peak),
+        None => (track.rg_album_gain?, track.rg_album_peak),
+    };
+    Some(ReplayGain { gain_db, peak })
 }
 
 fn album_item(album: &AlbumSummary) -> fb_ui::AlbumItem {
@@ -2721,7 +3175,7 @@ fn auto_playlist_item(playlist: &AutoPlaylist) -> AutoPlaylistItem {
 
 // ---- 纯函数：封面 / 播放列表导入导出 ----
 
-fn decode_cover(data: &[u8]) -> Option<egui::ColorImage> {
+fn decode_cover(data: &[u8]) -> Option<CoverImage> {
     let image = image::load_from_memory(data).ok()?;
     let image = if image.width() > 512 || image.height() > 512 {
         image.thumbnail(512, 512)
@@ -2729,29 +3183,39 @@ fn decode_cover(data: &[u8]) -> Option<egui::ColorImage> {
         image
     };
     let rgba = image.to_rgba8();
-    Some(egui::ColorImage::from_rgba_unmultiplied(
+    CoverImage::new(
         [rgba.width() as usize, rgba.height() as usize],
-        rgba.as_raw(),
-    ))
+        rgba.into_raw(),
+    )
 }
 
-/// 只补齐缺失的封面；已有缓存不重新解码。DB 错误上抛，坏图直接跳过。
-fn load_cover_cache(
-    library: &Library,
+/// 专辑引用但尚未解码的封面，去重。
+fn missing_covers(
     albums: &[AlbumSummary],
-    cache: &mut HashMap<String, Arc<egui::ColorImage>>,
+    cache: &HashMap<String, Arc<CoverImage>>,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    albums
+        .iter()
+        .filter_map(|album| album.cover_hash.as_ref())
+        .filter(|hash| !cache.contains_key(*hash) && seen.insert(*hash))
+        .cloned()
+        .collect()
+}
+
+/// 用独立连接读取并解码封面；坏图跳过，`emit` 返回 false 时停止。
+fn decode_covers(
+    db_path: &Path,
+    hashes: Vec<String>,
+    mut emit: impl FnMut(String, Arc<CoverImage>) -> bool,
 ) -> Result<(), String> {
-    for album in albums {
-        let Some(hash) = album.cover_hash.as_deref() else {
-            continue;
-        };
-        if cache.contains_key(hash) {
-            continue;
-        }
-        if let Some(cover) = library.cover(hash).map_err(|err| err.to_string())?
+    let library = Library::open(db_path).map_err(|err| err.to_string())?;
+    for hash in hashes {
+        if let Some(cover) = library.cover(&hash).map_err(|err| err.to_string())?
             && let Some(image) = decode_cover(&cover.data)
+            && !emit(hash, Arc::new(image))
         {
-            cache.insert(hash.to_owned(), Arc::new(image));
+            break;
         }
     }
     Ok(())
@@ -2971,50 +3435,6 @@ fn seek_fraction(
     Some((target.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0))
 }
 
-fn create_media_controls(
-    cc: &eframe::CreationContext<'_>,
-) -> Result<(MediaControls, Receiver<MediaControlEvent>), String> {
-    if !media_controls_available() {
-        return Err("没有可用的系统媒体控制后端".into());
-    }
-    let hwnd = platform_hwnd(cc);
-    #[cfg(target_os = "windows")]
-    if hwnd.is_none() {
-        return Err("无法获取窗口句柄".into());
-    }
-    let mut controls = MediaControls::new(PlatformConfig {
-        display_name: "foobar-rs",
-        dbus_name: "io.github.wang1zhen.foobar-rs",
-        hwnd,
-    })
-    .map_err(|err| err.to_string())?;
-    let (tx, rx) = mpsc::channel();
-    let ctx = cc.egui_ctx.clone();
-    controls
-        .attach(move |event| {
-            let _ = tx.send(event);
-            // 媒体键不会产生 winit 事件；主动唤醒界面以便下一帧 drain。
-            ctx.request_repaint();
-        })
-        .map_err(|err| err.to_string())?;
-    Ok((controls, rx))
-}
-
-#[cfg(target_os = "windows")]
-fn platform_hwnd(cc: &eframe::CreationContext<'_>) -> Option<*mut std::ffi::c_void> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let handle = cc.window_handle().ok()?;
-    match handle.as_raw() {
-        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as *mut std::ffi::c_void),
-        _ => None,
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn platform_hwnd(_cc: &eframe::CreationContext<'_>) -> Option<*mut std::ffi::c_void> {
-    None
-}
-
 #[cfg(target_os = "linux")]
 fn media_controls_available() -> bool {
     session_bus_available(
@@ -3060,12 +3480,6 @@ fn can_reload(loading: bool, busy: bool) -> bool {
 
 fn can_run(loading: bool, busy: bool) -> bool {
     !loading && !busy
-}
-
-/// 插件事件在本帧 set_model 前已 poll，只有收到事件时才需要立即补一帧。
-/// loading/busy 的轮询由 request_repaint_after 负责。
-fn plugin_should_request_now(changed: bool) -> bool {
-    changed
 }
 
 fn plugin_item_from_summary(summary: &PluginSummary) -> PluginItem {
@@ -3229,6 +3643,7 @@ fn audio_event_token(event: &AudioEvent) -> PlaybackToken {
     match event {
         AudioEvent::Started { token, .. }
         | AudioEvent::Ended { token }
+        | AudioEvent::Reconnecting { token, .. }
         | AudioEvent::Error { token, .. } => *token,
     }
 }
@@ -3244,6 +3659,7 @@ fn remote_event_session(event: &RemoteEvent) -> u64 {
         | RemoteEvent::Search { session, .. }
         | RemoteEvent::AlbumTracks { session, .. }
         | RemoteEvent::Downloaded { session, .. }
+        | RemoteEvent::CoverArt { session, .. }
         | RemoteEvent::Scrobbled { session, .. }
         | RemoteEvent::Error { session, .. } => *session,
     }
@@ -3261,6 +3677,31 @@ fn scrobble_threshold(duration: Option<Duration>) -> Duration {
 
 fn scrobble_due(duration: Option<Duration>, position: Duration) -> bool {
     position >= scrobble_threshold(duration)
+}
+
+/// 清掉进程中断留下的 `.part`；正常取消和失败由远程线程自己删除。
+fn remove_stale_parts(root: &Path, now: SystemTime) {
+    let list = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten();
+    let files = list(root).flat_map(|entry| {
+        let path = entry.path();
+        // file_type 不跟随符号链接，不会离开缓存目录。
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            list(&path).map(|entry| entry.path()).collect()
+        } else {
+            vec![path]
+        }
+    });
+    for path in files.filter(|path| is_partial_download(path)) {
+        let stale = fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| {
+                now.duration_since(modified)
+                    .is_ok_and(|age| age >= STALE_PART_AGE)
+            });
+        if stale {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// 收集 `cache/remote` 根目录旧文件与各 server 子目录内的文件，统一参与上限淘汰。
@@ -3334,10 +3775,11 @@ fn cache_files_to_evict(
 }
 
 fn playback_view(
-    snapshot: &PlaybackSnapshot,
+    playback: &PlaybackState,
     library: &[TrackRecord],
     position: Duration,
 ) -> PlaybackView {
+    let snapshot = playback.snapshot();
     let record = snapshot
         .track
         .as_ref()
@@ -3366,6 +3808,21 @@ fn playback_view(
         position_secs: position.as_secs_f32(),
         duration_secs: snapshot.duration.unwrap_or_default().as_secs_f32(),
         volume: snapshot.volume,
+        repeat: match playback.queue().repeat() {
+            RepeatMode::Off => RepeatView::Off,
+            RepeatMode::All => RepeatView::All,
+            RepeatMode::One => RepeatView::One,
+        },
+        shuffle: playback.queue().shuffle(),
+        up_next: playback
+            .queue()
+            .upcoming(UP_NEXT_LIMIT)
+            .into_iter()
+            .map(|track| UpNextItem {
+                title: track.title.clone(),
+                artist: track.artist.clone().unwrap_or_else(|| "未知艺术家".into()),
+            })
+            .collect(),
     }
 }
 
@@ -3429,6 +3886,11 @@ fn radio_track(station: &RadioStationItem) -> Track {
     }
 }
 
+/// 用户保存的电台；插件源的 HTTP 曲目是有限长度，不能无限重连。
+fn is_radio_track(id: &TrackId) -> bool {
+    id.as_str().starts_with("radio:")
+}
+
 fn is_radio_location(location: &MediaLocation) -> bool {
     matches!(location, MediaLocation::Remote { url } if valid_http_url(url))
 }
@@ -3459,6 +3921,8 @@ fn command_needs_audio(command: &AudioCommand) -> bool {
     matches!(
         command,
         AudioCommand::Play { .. }
+            | AudioCommand::PlayStream { .. }
+            | AudioCommand::PlayGrowing { .. }
             | AudioCommand::Pause
             | AudioCommand::Resume
             | AudioCommand::Seek(_)
@@ -3597,7 +4061,7 @@ fn expand_tilde_with(input: &str, home: Option<&Path>) -> PathBuf {
 }
 
 /// 窗口图标：主色圆底加一个深色播放三角，和界面里的播放键一致。
-fn app_icon() -> egui::IconData {
+fn app_icon() -> image::RgbaImage {
     const SIZE: usize = 64;
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
     let center = (SIZE as f32 - 1.0) / 2.0;
@@ -3618,11 +4082,7 @@ fn app_icon() -> egui::IconData {
             rgba[offset..offset + 4].copy_from_slice(&pixel);
         }
     }
-    egui::IconData {
-        rgba,
-        width: SIZE as u32,
-        height: SIZE as u32,
-    }
+    image::RgbaImage::from_raw(SIZE as u32, SIZE as u32, rgba).expect("缓冲区长度与尺寸一致")
 }
 
 fn inside_triangle(x: f32, y: f32, [a, b, c]: [(f32, f32); 3]) -> bool {
@@ -3731,35 +4191,10 @@ fn utc_timestamp(now: SystemTime) -> String {
     )
 }
 
-/// 只认精确的 `--gpui`；用 `args_os` 扫描，非 UTF-8 参数不会触发 panic。
-fn wants_gpui(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
-    args.into_iter().any(|arg| arg == "--gpui")
-}
-
-fn main() -> eframe::Result {
+fn main() {
     install_panic_hook();
-    if wants_gpui(std::env::args_os()) {
-        if let Err(err) = gpui_preview::run() {
-            eprintln!("GPUI 预览启动失败：{err}");
-            std::process::exit(1);
-        }
-        return Ok(());
-    }
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("foobar-rs")
-            .with_app_id("io.github.wang1zhen.foobar-rs")
-            .with_icon(app_icon())
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size(fb_ui::tokens::size::MIN_WINDOW),
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        "foobar-rs",
-        options,
-        Box::new(|cc| Ok(Box::new(legacy_ui::LegacyShell::new(cc)?))),
-    )
+    // 旧的 `--gpui` 参数已无意义，直接忽略，已有的启动脚本照常工作。
+    shell::run();
 }
 
 #[cfg(test)]
@@ -3788,6 +4223,10 @@ mod tests {
             rg_album_gain: None,
             rg_album_peak: None,
         }
+    }
+
+    fn cover(rgba: [u8; 4]) -> Arc<CoverImage> {
+        Arc::new(CoverImage::new([1, 1], rgba.to_vec()).expect("1x1 RGBA"))
     }
 
     #[test]
@@ -3827,165 +4266,124 @@ mod tests {
         };
         let mut model = UiModel::default();
         let mut old = HashMap::new();
-        old.insert(
-            "old".to_owned(),
-            Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::RED)),
-        );
+        old.insert("old".to_owned(), cover([255, 0, 0, 255]));
         rebuild_static_model(&mut model, &snapshot, &old);
         assert!(model.covers.contains_key("old"));
 
         let mut new = HashMap::new();
-        new.insert(
-            "new".to_owned(),
-            Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::BLUE)),
-        );
+        new.insert("new".to_owned(), cover([0, 0, 255, 255]));
         rebuild_static_model(&mut model, &snapshot, &new);
         assert!(model.covers.contains_key("new"));
         assert!(!model.covers.contains_key("old"));
     }
 
-    #[test]
-    fn exchange_model_keeps_library_across_frames() {
-        let ctx = egui::Context::default();
-        let mut state = UiState::new(&ctx, UiModel::default(), fb_ui::UiPreferences::default());
-        let covers = HashMap::new();
-        let snapshot = LibrarySnapshot {
-            tracks: vec![record("local:/a.flac", "A", None, None)],
-            albums: Vec::new(),
-            playlists: Vec::new(),
-            autoplaylists: Vec::new(),
+    fn test_app() -> (tempfile::TempDir, App) {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = Dirs {
+            config: temp.path().join("config"),
+            data: temp.path().join("data"),
         };
-        let mut model = UiModel::default();
-        let mut model_generation = 0;
-        let mut state_model_generation = 0;
-        let snapshot_generation = 1;
-        for _ in 0..4 {
-            if model_generation != snapshot_generation {
-                rebuild_static_model(&mut model, &snapshot, &covers);
-                model_generation = snapshot_generation;
-            }
-            assert_eq!(model.tracks.len(), 1);
-            exchange_model(
-                &mut state,
-                &mut model,
-                &mut model_generation,
-                &mut state_model_generation,
-            );
-            assert_eq!(state.model().tracks.len(), 1);
+        fs::create_dir_all(&dirs.config).unwrap();
+        fs::create_dir_all(&dirs.data).unwrap();
+        let app = App::new(&dirs).unwrap();
+        (temp, app)
+    }
+
+    fn remote_login() -> Login {
+        Login {
+            username: "alice".into(),
+            password: "hunter2".into(),
+            api_key: String::new(),
+        }
+    }
+
+    fn connected(app: &App) -> RemoteEvent {
+        RemoteEvent::Connected {
+            session: app.remote_session,
+            server: ServerInfo::default(),
+            extensions: Vec::new(),
         }
     }
 
     #[test]
-    fn exchange_model_does_not_resurrect_removed_tracks() {
-        let ctx = egui::Context::default();
-        let mut state = UiState::new(&ctx, UiModel::default(), fb_ui::UiPreferences::default());
-        let covers = HashMap::new();
-        let two = LibrarySnapshot {
-            tracks: vec![
-                record("local:/a.flac", "A", None, None),
-                record("local:/b.flac", "B", None, None),
-            ],
-            albums: Vec::new(),
-            playlists: Vec::new(),
-            autoplaylists: Vec::new(),
-        };
-        let one = LibrarySnapshot {
-            tracks: vec![record("local:/a.flac", "A", None, None)],
-            albums: Vec::new(),
-            playlists: Vec::new(),
-            autoplaylists: Vec::new(),
-        };
-        let mut model = UiModel::default();
-        let mut model_generation = 0;
-        let mut state_model_generation = 0;
-        let mut snapshot_generation = 1;
-        for _ in 0..2 {
-            if model_generation != snapshot_generation {
-                rebuild_static_model(&mut model, &two, &covers);
-                model_generation = snapshot_generation;
+    fn credentials_go_to_the_keychain_only_after_an_opted_in_connection() {
+        let (_temp, mut app) = test_app();
+        app.connect_remote("https://music.example/", remote_login(), true);
+        assert!(app.credential_requests.is_empty(), "连上之前不保存");
+        let event = connected(&app);
+        app.handle_remote_event(event);
+        let server = match app.credential_requests.pop() {
+            Some(CredentialRequest::Save { server, login }) => {
+                assert!(login == remote_login());
+                server
             }
-            exchange_model(
-                &mut state,
-                &mut model,
-                &mut model_generation,
-                &mut state_model_generation,
-            );
-        }
-        assert_eq!(state.model().tracks.len(), 2);
+            _ => panic!("应请求保存"),
+        };
+        app.credentials_saved(server.clone(), Err("locked".into()));
+        assert_eq!(app.settings.remote_server, None, "写入失败不记地址");
+        app.credentials_saved(server.clone(), Ok(()));
+        let saved = fs::read_to_string(&app.settings_path).unwrap();
+        assert!(saved.contains("music.example") && !saved.contains("hunter2"));
 
-        snapshot_generation += 1;
-        for _ in 0..4 {
-            if model_generation != snapshot_generation {
-                rebuild_static_model(&mut model, &one, &covers);
-                model_generation = snapshot_generation;
-            }
-            exchange_model(
-                &mut state,
-                &mut model,
-                &mut model_generation,
-                &mut state_model_generation,
-            );
-            let tracks = &state.model().tracks;
-            assert_eq!(tracks.len(), 1);
-            assert!(tracks.iter().all(|track| track.id != "local:/b.flac"));
-        }
+        app.disconnect_remote();
+        assert_eq!(app.settings.remote_server, None);
+        assert!(matches!(
+            app.credential_requests.pop(),
+            Some(CredentialRequest::Forget { server: forgotten }) if forgotten == server
+        ));
     }
 
     #[test]
-    fn exchange_model_does_not_resurrect_old_covers() {
-        let ctx = egui::Context::default();
-        let mut state = UiState::new(&ctx, UiModel::default(), fb_ui::UiPreferences::default());
-        let snapshot = LibrarySnapshot {
-            tracks: Vec::new(),
-            albums: Vec::new(),
-            playlists: Vec::new(),
-            autoplaylists: Vec::new(),
-        };
-        let mut old = HashMap::new();
-        old.insert(
-            "old".to_owned(),
-            Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::RED)),
-        );
-        let mut new = HashMap::new();
-        new.insert(
-            "new".to_owned(),
-            Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::BLUE)),
-        );
-        let mut model = UiModel::default();
-        let mut model_generation = 0;
-        let mut state_model_generation = 0;
-        let mut snapshot_generation = 1;
-        for _ in 0..2 {
-            if model_generation != snapshot_generation {
-                rebuild_static_model(&mut model, &snapshot, &old);
-                model_generation = snapshot_generation;
-            }
-            exchange_model(
-                &mut state,
-                &mut model,
-                &mut model_generation,
-                &mut state_model_generation,
-            );
-        }
-        assert!(state.model().covers.contains_key("old"));
+    fn connecting_without_remember_removes_saved_credentials() {
+        let (_temp, mut app) = test_app();
+        app.settings.remote_server = Some("https://music.example/".into());
+        app.connect_remote("https://music.example/", remote_login(), false);
+        let event = connected(&app);
+        app.handle_remote_event(event);
+        assert_eq!(app.settings.remote_server, None);
+        assert!(matches!(
+            app.credential_requests.as_slice(),
+            [CredentialRequest::Forget { .. }]
+        ));
+    }
 
-        snapshot_generation += 1;
-        for _ in 0..4 {
-            if model_generation != snapshot_generation {
-                rebuild_static_model(&mut model, &snapshot, &new);
-                model_generation = snapshot_generation;
-            }
-            exchange_model(
-                &mut state,
-                &mut model,
-                &mut model_generation,
-                &mut state_model_generation,
-            );
-            let covers = &state.model().covers;
-            assert_eq!(covers.len(), 1);
-            assert!(covers.contains_key("new"));
-            assert!(!covers.contains_key("old"));
-        }
+    #[test]
+    fn repeat_and_shuffle_persist_and_reach_the_model() {
+        let (_temp, mut app) = test_app();
+        app.handle_action(UiAction::CycleRepeat);
+        app.handle_action(UiAction::ToggleShuffle);
+        app.sync_model();
+        assert_eq!(app.model.playback.repeat, RepeatView::All);
+        assert!(app.model.playback.shuffle);
+        let (saved, _) = Settings::load(&app.settings_path);
+        assert_eq!((saved.repeat, saved.shuffle), (RepeatMode::All, true));
+
+        app.handle_action(UiAction::CycleRepeat);
+        app.handle_action(UiAction::CycleRepeat);
+        assert_eq!(app.playback.queue().repeat(), RepeatMode::Off);
+    }
+
+    #[test]
+    fn dialog_result_is_applied_on_poll_and_cancel_is_a_no_op() {
+        let (temp, mut app) = test_app();
+        app.open_dialog(DialogPurpose::AddFolder, std::future::pending());
+        app.poll_dialog();
+        assert!(app.dialog.is_some(), "未完成时保持等待");
+        app.open_dialog(DialogPurpose::AddFolder, std::future::ready(None));
+        assert_eq!(app.status.as_deref(), Some("已有一个文件对话框打开"));
+
+        app.dialog = None;
+        app.open_dialog(DialogPurpose::AddFolder, std::future::ready(None));
+        app.poll_dialog();
+        assert!(app.dialog.is_none() && app.settings.folders.is_empty());
+
+        let picked = rfd::FileHandle::from(temp.path().to_path_buf());
+        app.open_dialog(DialogPurpose::AddFolder, std::future::ready(Some(picked)));
+        app.poll_dialog();
+        assert_eq!(
+            app.settings.folders[0].path,
+            temp.path().display().to_string()
+        );
     }
 
     #[test]
@@ -4125,7 +4523,7 @@ mod tests {
             Some("艺人"),
             Some("专辑"),
         )];
-        let view = playback_view(&state.snapshot(), &library, Duration::from_secs(12));
+        let view = playback_view(&state, &library, Duration::from_secs(12));
         assert_eq!(view.track_id.as_deref(), Some("local:/music/a.flac"));
         assert_eq!(view.title, "Core Title");
         assert_eq!(view.artist, "艺人");
@@ -4135,11 +4533,11 @@ mod tests {
         assert_eq!(view.duration_secs, 60.0);
         assert_eq!(view.volume, 0.4);
 
-        let missing = playback_view(&state.snapshot(), &[], Duration::ZERO);
+        let missing = playback_view(&state, &[], Duration::ZERO);
         assert_eq!(missing.artist, "未知艺术家");
         assert_eq!(missing.album, "未知专辑");
 
-        let idle = playback_view(&PlaybackState::new().snapshot(), &[], Duration::ZERO);
+        let idle = playback_view(&PlaybackState::new(), &[], Duration::ZERO);
         assert_eq!(idle.track_id, None);
         assert_eq!(idle.title, "");
         assert_eq!(idle.status, UiStatus::Stopped);
@@ -4320,6 +4718,120 @@ mod tests {
             suffix: String::new(),
         });
         assert_eq!(unknown.duration, None);
+    }
+
+    #[test]
+    fn stale_parts_are_removed_but_recent_ones_and_audio_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = dir.path().join("server");
+        fs::create_dir(&server).unwrap();
+        for path in [
+            dir.path().join("a.part"),
+            server.join("b.part"),
+            server.join("c.flac"),
+        ] {
+            fs::write(path, b"x").unwrap();
+        }
+        remove_stale_parts(dir.path(), SystemTime::now());
+        assert!(server.join("b.part").exists(), "刚写过的可能属于另一个实例");
+        remove_stale_parts(dir.path(), SystemTime::now() + STALE_PART_AGE * 2);
+        assert!(!dir.path().join("a.part").exists());
+        assert!(!server.join("b.part").exists());
+        assert!(server.join("c.flac").exists());
+    }
+
+    /// 已开始下载远程曲目 `s1`、尚未收到数据的宿主。
+    fn app_downloading_remote_track() -> (tempfile::TempDir, App, Arc<Transfer>) {
+        let (temp, mut app) = test_app();
+        app.audio = None;
+        app.remote_server_key = Some("https://music.example/".into());
+        app.remote_view.tracks = vec![RemoteTrackItem {
+            id: "s1".into(),
+            title: "Song".into(),
+            suffix: "flac".into(),
+            ..RemoteTrackItem::default()
+        }];
+        app.play_remote_track("s1");
+        // 真实远程线程未连接，会把原进度标记为失败；换成由测试控制的。
+        let transfer = Arc::new(Transfer::default());
+        app.remote_stream.as_mut().unwrap().transfer = Arc::clone(&transfer);
+        (temp, app, transfer)
+    }
+
+    #[test]
+    fn remote_track_starts_after_prebuffer_and_is_not_restarted_when_done() {
+        let (_temp, mut app, transfer) = app_downloading_remote_track();
+        transfer.advance(REMOTE_PREBUFFER - 1);
+        app.start_growing_playback();
+        assert!(app.buffering_current() && app.growing.is_none());
+
+        transfer.advance(1);
+        app.start_growing_playback();
+        assert!(!app.buffering_current());
+        assert!(app.growing.is_some(), "应开始边下边播");
+
+        let before = app.audio_token;
+        let request = app.remote_download_request;
+        app.handle_downloaded(request, "s1".into(), "/cache/s1.flac".into());
+        assert_eq!(app.audio_token, before, "下载完成不能从头重播");
+        assert!(app.remote_downloading.is_none());
+    }
+
+    #[test]
+    fn unstreamable_file_waits_for_the_complete_download() {
+        let (_temp, mut app, transfer) = app_downloading_remote_track();
+        transfer.advance(REMOTE_PREBUFFER);
+        app.start_growing_playback();
+        let token = app.growing.as_ref().unwrap().token;
+        app.expected_audio = Some(token);
+        app.handle_audio_event(AudioEvent::Error {
+            token,
+            message: "moov".into(),
+        });
+        assert!(app.buffering_current(), "应继续等待完整文件");
+        app.start_growing_playback();
+        assert!(app.growing.is_none(), "不再重试边下边播");
+
+        let request = app.remote_download_request;
+        let before = app.audio_token;
+        app.handle_downloaded(request, "s1".into(), "/cache/s1.flac".into());
+        assert_ne!(app.audio_token, before, "下载完成后从文件播放");
+    }
+
+    #[test]
+    fn failed_download_does_not_skip_to_the_next_track() {
+        let (_temp, mut app, transfer) = app_downloading_remote_track();
+        transfer.advance(REMOTE_PREBUFFER);
+        app.start_growing_playback();
+        let token = app.growing.as_ref().unwrap().token;
+        app.expected_audio = Some(token);
+        transfer.finish(false);
+        app.status = None;
+        app.handle_audio_event(AudioEvent::Ended { token });
+        assert_eq!(app.status, None, "等待远程错误事件说明原因");
+        assert_eq!(app.current_track_id(), Some("s1"));
+    }
+
+    #[test]
+    fn remote_covers_are_requested_once_and_dropped_on_disconnect() {
+        let (_temp, mut app) = test_app();
+        app.remote_view.albums = vec![RemoteAlbumItem {
+            id: "a".into(),
+            cover_art: Some("al-a".into()),
+            ..RemoteAlbumItem::default()
+        }];
+        app.request_remote_covers();
+        assert!(app.remote_covers.contains("al-a"));
+        app.handle_remote_event(RemoteEvent::CoverArt {
+            session: app.remote_session,
+            id: "al-a".into(),
+            data: PNG_1X1.to_vec(),
+        });
+        app.sync_model();
+        assert!(app.model.covers.contains_key("al-a"));
+        app.disconnect_remote();
+        app.sync_model();
+        assert!(!app.model.covers.contains_key("al-a"));
     }
 
     #[test]
@@ -4750,12 +5262,6 @@ mod tests {
     }
 
     #[test]
-    fn plugin_repaint_requests_now_only_for_events() {
-        assert!(plugin_should_request_now(true));
-        assert!(!plugin_should_request_now(false));
-    }
-
-    #[test]
     fn plugin_disabled_list_toggles_without_duplicates() {
         let mut disabled = vec!["com.example.a".to_owned()];
         set_disabled_plugin(&mut disabled, "com.example.a", false);
@@ -5157,7 +5663,7 @@ mod tests {
         if with_cover {
             fs::write(music.join("cover.jpg"), jpeg_1x1()).unwrap();
         }
-        let report = scan_dir_with_options(&music, &ScanOptions::default());
+        let report = fb_library::scan_dir(&music);
         assert_eq!(report.tracks.len(), 1);
         let db = dir.path().join("library.sqlite");
         let mut library = Library::open(&db).unwrap();
@@ -5170,22 +5676,33 @@ mod tests {
     #[test]
     fn decode_cover_accepts_png_and_rejects_garbage() {
         let image = decode_cover(PNG_1X1).expect("内置 1x1 PNG 应能解码");
-        assert_eq!(image.size, [1, 1]);
+        assert_eq!(image.size(), [1, 1]);
+        assert_eq!(image.pixels(), &[255, 0, 0, 255]);
         assert!(decode_cover(b"not an image").is_none());
     }
 
     #[test]
-    fn cover_cache_loads_scanned_covers() {
-        let (_dir, library, _song) = library_with_wav(true);
+    fn covers_decode_in_batches_and_skip_cached_or_missing_ones() {
+        let (dir, library, _song) = library_with_wav(true);
         let snapshot = library.snapshot().unwrap();
-        assert_eq!(snapshot.albums.len(), 1);
         let hash = snapshot.albums[0]
             .cover_hash
             .clone()
             .expect("目录封面应进入专辑");
         let mut cache = HashMap::new();
-        load_cover_cache(&library, &snapshot.albums, &mut cache).unwrap();
+        let missing = missing_covers(&snapshot.albums, &cache);
+        assert_eq!(missing, std::slice::from_ref(&hash));
+        decode_covers(
+            &dir.path().join("library.sqlite"),
+            missing,
+            |hash, image| {
+                cache.insert(hash, image);
+                true
+            },
+        )
+        .unwrap();
         assert!(cache.contains_key(&hash));
+        assert!(missing_covers(&snapshot.albums, &cache).is_empty());
         assert_eq!(
             album_item(&snapshot.albums[0]).cover_key.as_deref(),
             Some(hash.as_str())
@@ -5193,11 +5710,8 @@ mod tests {
 
         let (_dir, library, _song) = library_with_wav(false);
         let snapshot = library.snapshot().unwrap();
-        assert_eq!(snapshot.albums[0].cover_hash, None);
         assert_eq!(album_item(&snapshot.albums[0]).cover_key, None);
-        let mut cache = HashMap::new();
-        load_cover_cache(&library, &snapshot.albums, &mut cache).unwrap();
-        assert!(cache.is_empty());
+        assert!(missing_covers(&snapshot.albums, &HashMap::new()).is_empty());
     }
 
     #[test]
@@ -5348,24 +5862,36 @@ mod tests {
         );
     }
 
+    fn gain(gain_db: f32) -> Option<ReplayGain> {
+        Some(ReplayGain {
+            gain_db,
+            peak: None,
+        })
+    }
+
     #[test]
-    fn eq_is_sent_only_after_pointer_release() {
-        assert!(should_send_eq(true, false));
-        assert!(!should_send_eq(true, true));
-        assert!(!should_send_eq(false, false));
-        assert!(!should_send_eq(false, true));
+    fn replaygain_peak_above_full_scale_limits_volume() {
+        let gain = |peak| {
+            Some(ReplayGain {
+                gain_db: 6.0,
+                peak: Some(peak),
+            })
+        };
+        assert_eq!(effective_volume(1.0, gain(1.25), true), 0.8);
+        assert_eq!(effective_volume(1.0, gain(0.5), true), 1.0);
+        assert_eq!(effective_volume(1.0, gain(f32::NAN), true), 1.0);
     }
 
     #[test]
     fn effective_volume_applies_gain_with_clamp() {
         assert_eq!(effective_volume(0.5, None, true), 0.5);
-        assert_eq!(effective_volume(0.5, Some(0.0), true), 0.5);
-        assert!((effective_volume(1.0, Some(-6.0206), true) - 0.5).abs() < 0.001);
-        assert_eq!(effective_volume(0.8, Some(6.0), true), 1.0);
-        assert_eq!(effective_volume(0.8, Some(-1_000.0), true), 0.0);
+        assert_eq!(effective_volume(0.5, gain(0.0), true), 0.5);
+        assert!((effective_volume(1.0, gain(-6.0206), true) - 0.5).abs() < 0.001);
+        assert_eq!(effective_volume(0.8, gain(6.0), true), 1.0);
+        assert_eq!(effective_volume(0.8, gain(-1_000.0), true), 0.0);
         assert_eq!(effective_volume(2.0, None, true), 1.0);
-        assert_eq!(effective_volume(0.5, Some(6.0), false), 0.5);
-        assert_eq!(effective_volume(0.5, Some(f32::NAN), true), 0.5);
+        assert_eq!(effective_volume(0.5, gain(6.0), false), 0.5);
+        assert_eq!(effective_volume(0.5, gain(f32::NAN), true), 0.5);
     }
 
     #[test]
@@ -5374,10 +5900,10 @@ mod tests {
         let mut track = record(id, "A", Some("Artist"), Some("Album"));
         track.rg_track_gain = Some(-6.0);
         track.rg_album_gain = Some(-3.0);
-        assert_eq!(replaygain_for(&[track.clone()], Some(id), true), Some(-6.0));
+        assert_eq!(replaygain_for(&[track.clone()], Some(id), true), gain(-6.0));
 
         track.rg_track_gain = None;
-        assert_eq!(replaygain_for(&[track.clone()], Some(id), true), Some(-3.0));
+        assert_eq!(replaygain_for(&[track.clone()], Some(id), true), gain(-3.0));
 
         track.rg_album_gain = None;
         assert_eq!(replaygain_for(&[track.clone()], Some(id), true), None);
@@ -5567,17 +6093,5 @@ mod tests {
         // 同一份偏好再提交一次即可重试成功，并清除失败标记。
         assert!(app.commit_ui_preferences(prefs));
         assert_eq!(Settings::load(&path).0.ui, app.settings.ui);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn gpui_flag_scan_accepts_non_utf8_arguments() {
-        use std::os::unix::ffi::OsStringExt;
-
-        let bad = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
-        assert!(!wants_gpui(vec![bad.clone()].into_iter()));
-        assert!(wants_gpui(
-            vec![bad, std::ffi::OsString::from("--gpui")].into_iter()
-        ));
     }
 }

@@ -5,8 +5,8 @@ use crate::layout::Layout;
 /// Schema version of [`AppConfig`]. Bump when the shape changes incompatibly.
 pub const CONFIG_VERSION: u32 = 1;
 
-/// Persisted application configuration. M0 only carries the layout tree;
-/// migrations and atomic writes arrive with the app crate.
+/// Persisted application configuration. Carries the layout tree;
+/// the app crate handles migrations and atomic writes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     pub version: u32,

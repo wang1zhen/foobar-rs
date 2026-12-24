@@ -1,4 +1,4 @@
-//! M0 capability probe for a Navidrome / OpenSubsonic server.
+//! Capability probe for a Navidrome / OpenSubsonic server.
 //!
 //! Configuration comes from the environment only, so credentials never appear
 //! on the command line:
@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fb_remote::{Auth, NavidromeClient, NavidromeConfig, SearchQuery, StreamOptions};
 
 const USAGE: &str = "\
-navidrome-probe — M0 Navidrome/OpenSubsonic capability probe
+navidrome-probe — Navidrome/OpenSubsonic capability probe
 
 Required:
   NAVIDROME_URL=https://music.example.com
@@ -153,7 +153,6 @@ async fn run() -> Result<(), u8> {
         full_probe(&client).await?;
     }
 
-    println!("M2 TODO: remote Read+Seek cache/prefetch, transcode seek fallback, scrobble dedupe");
     Ok(())
 }
 
@@ -205,7 +204,12 @@ async fn full_probe(client: &NavidromeClient) -> Result<(), u8> {
         .ok_or_else(|| missing("getAlbum returned no songs"))?;
     let temp = TempDownload::new();
     let bytes = client
-        .download(&song.id, &StreamOptions::default(), temp.path())
+        .download(
+            &song.id,
+            &StreamOptions::default(),
+            temp.path(),
+            &fb_core::Transfer::default(),
+        )
         .await
         .map_err(|error| report("download", &error))?;
     let file_len = std::fs::metadata(temp.path())

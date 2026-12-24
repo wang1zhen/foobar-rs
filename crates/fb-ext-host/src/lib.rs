@@ -4,8 +4,8 @@
 
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use fb_ext_api::{ManifestError, Permission, PluginManifest, SourceManifest, is_valid_sha256_hex};
 use sha2::{Digest, Sha256};
@@ -37,6 +37,8 @@ pub const MAX_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// HTTP total request timeout for `host.http_get`.
 pub const HTTP_TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
+/// Default wall-clock budget of one plugin invocation.
+pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `host.http_get` result: no `network_access`, no active source or host not
 /// allowed.
@@ -52,7 +54,8 @@ pub const HTTP_ERROR: i32 = -5;
 /// `host.http_get` result: guest buffer is smaller than the response.
 pub const HTTP_BUFFER_TOO_SMALL: i32 = -6;
 
-/// `host.read_file` result: `read_files` permission not granted.
+/// `host.read_file` result: `read_files` permission not granted, no import in
+/// progress, or the path is outside the imported file's directory.
 pub const READ_FILE_DENIED: i32 = -1;
 /// `host.read_file` result: invalid path, range or UTF-8.
 pub const READ_FILE_INVALID: i32 = -2;
@@ -114,6 +117,9 @@ pub struct HostConfig {
     pub fuel: u64,
     /// Per-store linear memory cap.
     pub max_memory_bytes: usize,
+    /// Wall-clock budget of each plugin invocation. Fuel already bounds guest
+    /// code, so this is enforced where time can really pass: in host calls.
+    pub call_timeout: Duration,
 }
 
 impl Default for HostConfig {
@@ -121,6 +127,7 @@ impl Default for HostConfig {
         Self {
             fuel: 10_000_000,
             max_memory_bytes: 16 * 1024 * 1024,
+            call_timeout: DEFAULT_CALL_TIMEOUT,
         }
     }
 }
@@ -137,6 +144,9 @@ struct GuestState {
     limits: StoreLimits,
     permissions: Vec<Permission>,
     source_allowlist: Vec<String>,
+    /// Canonical directory readable during the current import.
+    read_root: Option<PathBuf>,
+    deadline: Instant,
 }
 
 /// A loaded plugin instance. Dropping it releases the store and its memory.
@@ -144,6 +154,7 @@ pub struct Invocation {
     store: Store<GuestState>,
     instance: Instance,
     fuel: u64,
+    call_timeout: Duration,
     import_declared: bool,
     sources: Vec<SourceManifest>,
 }
@@ -183,6 +194,7 @@ impl Host {
              buf_ptr: i32,
              buf_cap: i32|
              -> Result<i32, wasmtime::Error> {
+                remaining_time(&caller)?;
                 Ok(read_file_for_guest(
                     &mut caller,
                     path_ptr,
@@ -202,8 +214,10 @@ impl Host {
                   buf_ptr: i32,
                   buf_cap: i32|
                   -> Result<i32, wasmtime::Error> {
+                let timeout = remaining_time(&caller)?.min(HTTP_TOTAL_TIMEOUT);
                 Ok(http_get_for_guest(
                     &http,
+                    timeout,
                     &mut caller,
                     url_ptr,
                     url_len,
@@ -226,6 +240,8 @@ impl Host {
                 limits,
                 permissions: manifest.permissions.clone(),
                 source_allowlist: Vec::new(),
+                read_root: None,
+                deadline: Instant::now() + self.config.call_timeout,
             },
         );
         store.limiter(|state| &mut state.limits);
@@ -236,6 +252,7 @@ impl Host {
             store,
             instance,
             fuel: self.config.fuel,
+            call_timeout: self.config.call_timeout,
             import_declared: !manifest.importers.is_empty(),
             sources: manifest.sources.clone(),
         })
@@ -243,15 +260,17 @@ impl Host {
 }
 
 impl Invocation {
-    /// Restores the per-invocation fuel budget. Call this before running a
-    /// command, since fuel is cumulative for the lifetime of an `Invocation`.
+    /// Restores the per-invocation fuel and wall-clock budgets. Call this before
+    /// running a command, since both are cumulative for an `Invocation`.
     pub fn reset_fuel(&mut self) -> Result<(), HostError> {
         self.store.set_fuel(self.fuel)?;
+        self.store.data_mut().deadline = Instant::now() + self.call_timeout;
         Ok(())
     }
 
     /// Calls the guest importer ABI with `{"path": ...}` and returns its JSON
     /// response. Requires manifest `importers` and `read_files` permission.
+    /// While it runs, `host.read_file` can read the directory of `path`.
     pub fn import(&mut self, path: &Path) -> Result<String, HostError> {
         if !self.import_declared {
             return Err(HostError::ImporterNotDeclared);
@@ -265,9 +284,15 @@ impl Invocation {
             return Err(HostError::ReadFilesDenied);
         }
 
-        let path = path.to_str().ok_or(HostError::ImportPathNotUtf8)?;
-        let input = serde_json::to_vec(&serde_json::json!({ "path": path }))?;
-        self.call_json("fb_import", &input)
+        let text = path.to_str().ok_or(HostError::ImportPathNotUtf8)?;
+        let input = serde_json::to_vec(&serde_json::json!({ "path": text }))?;
+        self.store.data_mut().read_root = path
+            .canonicalize()
+            .ok()
+            .and_then(|path| path.parent().map(Path::to_path_buf));
+        let result = self.call_json("fb_import", &input);
+        self.store.data_mut().read_root = None;
+        result
     }
 
     /// Calls the guest source ABI with `{"source": ..., "query": ...}` and
@@ -484,6 +509,18 @@ impl Invocation {
     }
 }
 
+/// Time left for the current invocation; an exhausted budget traps the guest.
+fn remaining_time(caller: &Caller<'_, GuestState>) -> Result<Duration, wasmtime::Error> {
+    let left = caller
+        .data()
+        .deadline
+        .saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(HostError::Timeout.into());
+    }
+    Ok(left)
+}
+
 fn read_file_for_guest(
     caller: &mut Caller<'_, GuestState>,
     path_ptr: i32,
@@ -519,6 +556,16 @@ fn read_file_for_guest(
         return READ_FILE_INVALID;
     }
 
+    let Some(root) = caller.data().read_root.clone() else {
+        return READ_FILE_DENIED;
+    };
+    // Resolves `..` and symlinks; a missing file is an ordinary read error.
+    let Ok(path) = Path::new(&path).canonicalize() else {
+        return READ_FILE_ERROR;
+    };
+    if !path.starts_with(&root) {
+        return READ_FILE_DENIED;
+    }
     let Ok(file) = File::open(path) else {
         return READ_FILE_ERROR;
     };
@@ -560,6 +607,7 @@ fn guest_bytes(
 
 fn http_get_for_guest(
     client: &reqwest::blocking::Client,
+    timeout: Duration,
     caller: &mut Caller<'_, GuestState>,
     url_ptr: i32,
     url_len: i32,
@@ -613,7 +661,7 @@ fn http_get_for_guest(
         return HTTP_INVALID;
     }
 
-    let response = match client.get(url).send() {
+    let response = match client.get(url).timeout(timeout).send() {
         Ok(response) => response,
         Err(_) => return HTTP_ERROR,
     };
@@ -646,6 +694,8 @@ pub enum HostError {
     Wasmtime(#[from] wasmtime::Error),
     #[error(transparent)]
     Manifest(#[from] ManifestError),
+    #[error("plugin exceeded its time limit")]
+    Timeout,
     #[error("guest export `{0}` is missing")]
     MissingExport(String),
     #[error("guest export `{0}` has an unexpected signature")]

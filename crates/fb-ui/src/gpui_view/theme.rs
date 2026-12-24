@@ -1,13 +1,17 @@
 //! GPUI 视图用的颜色与排版常量。
 //!
-//! 数值与 `crate::tokens`（Material 3 明暗两套）一致；这里只保留 GPUI 侧用到的
-//! 角色，不依赖 egui 类型。`tokens.rs` 仍服务于旧视图，等 egui 移除后这里成为
-//! 唯一来源。
+//! 颜色角色命名参考 Material Design 3，只保留界面实际用到的子集。
 
-use gpui::{FontWeight, Hsla, rgb};
+use gpui::{Font, FontFallbacks, Hsla, font, rgb};
 
-pub(crate) const BODY_FAMILY: &str = "Noto Sans SC";
-pub(crate) const DISPLAY_FAMILY: &str = "Space Grotesk";
+/// 界面字体：西文用 Noto Sans，它没有的字由 Noto Sans CJK SC 补上。
+/// 在根元素上设置一次，子元素继承；单独改 `font_family` 会绕开这里。
+pub(crate) fn ui_font() -> Font {
+    Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec!["Noto Sans CJK SC".into()])),
+        ..font("Noto Sans")
+    }
+}
 
 pub(crate) const DISPLAY_SIZE: f32 = 26.0;
 pub(crate) const HEADLINE_SIZE: f32 = 19.0;
@@ -15,8 +19,6 @@ pub(crate) const TITLE_SIZE: f32 = 16.0;
 pub(crate) const BODY_SIZE: f32 = 14.0;
 pub(crate) const LABEL_SIZE: f32 = 12.0;
 pub(crate) const CAPTION_SIZE: f32 = 11.0;
-
-pub(crate) const DISPLAY_WEIGHT: FontWeight = FontWeight::MEDIUM;
 
 pub(crate) const SPACE_XS: f32 = 4.0;
 pub(crate) const SPACE_S: f32 = 8.0;
@@ -32,7 +34,7 @@ pub(crate) const TOP_BAR: f32 = 64.0;
 pub(crate) const NAV_ROW: f32 = 44.0;
 pub(crate) const TRACK_ROW: f32 = 40.0;
 
-/// 颜色角色，值与 `crate::tokens::Palette` 的 DARK/LIGHT 相同。
+/// 颜色角色（0xRRGGBB）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Palette {
     pub surface: u32,
@@ -107,8 +109,50 @@ impl Palette {
         dark: false,
     };
 
-    pub(crate) fn of(dark: bool) -> Self {
-        if dark { Self::DARK } else { Self::LIGHT }
+    /// 高对比：纯黑/纯白底，次要文字与主文字同色，描边清晰可见。
+    pub(crate) const CONTRAST_DARK: Self = Self {
+        surface: 0x0000_0000,
+        surface_container_low: 0x0000_0000,
+        surface_container: 0x0014_1414,
+        surface_container_high: 0x001F_1F1F,
+        surface_container_highest: 0x003D_3D3D,
+        on_surface: 0x00FF_FFFF,
+        on_surface_variant: 0x00FF_FFFF,
+        outline_variant: 0x00FF_FFFF,
+        primary: 0x00FF_E600,
+        on_primary: 0x0000_0000,
+        secondary_container: 0x00FF_E600,
+        on_secondary_container: 0x0000_0000,
+        error: 0x00FF_9A8F,
+        error_container: 0x0060_0000,
+        on_error_container: 0x00FF_FFFF,
+        ..Self::DARK
+    };
+
+    pub(crate) const CONTRAST_LIGHT: Self = Self {
+        surface: 0x00FF_FFFF,
+        surface_container_low: 0x00FF_FFFF,
+        surface_container: 0x00F2_F2F2,
+        surface_container_high: 0x00E6_E6E6,
+        surface_container_highest: 0x00C4_C4C4,
+        on_surface: 0x0000_0000,
+        on_surface_variant: 0x0000_0000,
+        outline_variant: 0x0000_0000,
+        primary: 0x0030_1499,
+        on_primary: 0x00FF_FFFF,
+        secondary_container: 0x0030_1499,
+        on_secondary_container: 0x00FF_FFFF,
+        error: 0x0090_0000,
+        ..Self::LIGHT
+    };
+
+    pub(crate) fn of(dark: bool, high_contrast: bool) -> Self {
+        match (dark, high_contrast) {
+            (true, false) => Self::DARK,
+            (false, false) => Self::LIGHT,
+            (true, true) => Self::CONTRAST_DARK,
+            (false, true) => Self::CONTRAST_LIGHT,
+        }
     }
 }
 
@@ -140,4 +184,66 @@ pub(crate) fn cover_tint(p: &Palette, seed: u32) -> u32 {
 /// 封面占位底色：容器色与种子色混合。
 pub(crate) fn cover_base(p: &Palette, seed: u32) -> Hsla {
     mix(p.surface_container_highest, cover_tint(p, seed), 0.18)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(hex: u32) -> f64 {
+        let channel = |shift: u32| {
+            let value = f64::from((hex >> shift) & 0xFF) / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+
+    fn contrast(a: u32, b: u32) -> f64 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// 正文目标：普通主题 WCAG AA（4.5:1），高对比主题 AAA（7:1）。
+    #[test]
+    fn text_roles_meet_contrast_targets() {
+        for (dark, high_contrast) in [(true, false), (false, false), (true, true), (false, true)] {
+            let p = Palette::of(dark, high_contrast);
+            let target = if high_contrast { 7.0 } else { 4.5 };
+            let pairs = [
+                ("on_surface", p.on_surface, p.surface),
+                ("on_surface/high", p.on_surface, p.surface_container_high),
+                ("variant", p.on_surface_variant, p.surface_container_low),
+                (
+                    "variant/container",
+                    p.on_surface_variant,
+                    p.surface_container,
+                ),
+                (
+                    "variant/high",
+                    p.on_surface_variant,
+                    p.surface_container_high,
+                ),
+                ("on_primary", p.on_primary, p.primary),
+                (
+                    "on_secondary",
+                    p.on_secondary_container,
+                    p.secondary_container,
+                ),
+                ("primary text", p.primary, p.surface_container_low),
+                ("error text", p.error, p.surface_container),
+                ("on_error", p.on_error_container, p.error_container),
+            ];
+            for (name, text, background) in pairs {
+                let ratio = contrast(text, background);
+                assert!(
+                    ratio >= target,
+                    "{name} dark={dark} hc={high_contrast}: {ratio:.2} < {target}"
+                );
+            }
+        }
+    }
 }

@@ -19,7 +19,7 @@ use gpui::{
 };
 
 use super::glyphs::{Glyph, icon};
-use super::theme::{BODY_FAMILY, BODY_SIZE, Palette, RADIUS_FULL, SPACE_S, color};
+use super::theme::{BODY_SIZE, Palette, RADIUS_FULL, SPACE_S, color};
 
 /// 内容变化（键入、删除、IME 提交、预编辑更新）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +32,14 @@ pub(crate) struct Submitted;
 /// Esc 取消编辑（设置字段用）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Cancelled;
+
+/// 服务器地址写入被拒（含 userinfo / query / fragment / 控制字符）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PasteRejected;
+
+/// 密码/API Key 写入被拒（含 CR/LF/Tab 等待支持的控制字符）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SecretRejected;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InputStyle {
@@ -55,11 +63,20 @@ pub(crate) struct TextInput {
     style: InputStyle,
     element_id: SharedString,
     aria_label: SharedString,
+    /// 密码类字段：字形/选区/AX 全部遮罩，复制剪切与平台读取不导出明文。
+    secret: bool,
+    /// 服务器地址字段：拒绝含 userinfo/query/fragment 的粘贴再写入内容。
+    url_paste_guard: bool,
 }
 
 impl EventEmitter<TextChanged> for TextInput {}
 impl EventEmitter<Submitted> for TextInput {}
 impl EventEmitter<Cancelled> for TextInput {}
+impl EventEmitter<PasteRejected> for TextInput {}
+impl EventEmitter<SecretRejected> for TextInput {}
+
+/// 密码/API Key 的遮罩字符；每个 Unicode 标量对应一个。
+const MASK_CHAR: char = '•';
 
 impl TextInput {
     pub(crate) fn new(
@@ -82,6 +99,8 @@ impl TextInput {
             style: InputStyle::Search,
             element_id: "search-input".into(),
             aria_label: "搜索曲目、专辑、艺术家".into(),
+            secret: false,
+            url_paste_guard: false,
         }
     }
 
@@ -111,12 +130,40 @@ impl TextInput {
             style: InputStyle::Field,
             element_id: id.into(),
             aria_label: aria_label.into(),
+            secret: false,
+            url_paste_guard: false,
         }
+    }
+
+    /// 密码/API Key 字段：真实 UTF-8 内容，显示与 AX 只给遮罩字形。
+    pub(crate) fn field_secret(
+        id: impl Into<SharedString>,
+        placeholder: impl Into<SharedString>,
+        aria_label: impl Into<SharedString>,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut input = Self::field(id, placeholder, "", aria_label, palette, cx);
+        input.secret = true;
+        input
+    }
+
+    /// 服务器地址字段：所有写入口先做敏感信息检查，拒绝的内容不进入内容/选区/布局。
+    pub(crate) fn with_url_paste_guard(mut self) -> Self {
+        self.url_paste_guard = true;
+        self
     }
 
     /// 外部把草稿重置为已提交值（Esc 取消/模型刷新）；不触发提交事件。
     pub(crate) fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         let content = text.into();
+        if self.reject_control_chars(&content, cx)
+            || (self.url_paste_guard
+                && !content.is_empty()
+                && self.reject_url_candidate(&content, cx))
+        {
+            return;
+        }
         self.content = content;
         self.selected_range = self.content.len()..self.content.len();
         self.selection_reversed = false;
@@ -130,6 +177,58 @@ impl TextInput {
 
     pub(crate) fn text(&self) -> &str {
         &self.content
+    }
+
+    /// 密码字段原子拒绝整次写入：保留原值/选区/预编辑，只发固定提示事件。
+    fn reject_control_chars(&self, text: &str, cx: &mut Context<Self>) -> bool {
+        if !self.secret || !text.chars().any(char::is_control) {
+            return false;
+        }
+        cx.emit(SecretRejected);
+        cx.notify();
+        true
+    }
+
+    fn reject_url_candidate(&self, candidate: &str, cx: &mut Context<Self>) -> bool {
+        if !sensitive_url_value(candidate) {
+            return false;
+        }
+        cx.emit(PasteRejected);
+        cx.notify();
+        true
+    }
+
+    /// 实际绘制/AX 使用的文本；密码字段每个字符一个遮罩字形。
+    fn display_text(&self) -> SharedString {
+        if self.secret && !self.content.is_empty() {
+            SharedString::from(MASK_CHAR.to_string().repeat(self.content.chars().count()))
+        } else {
+            self.content.clone()
+        }
+    }
+
+    /// 内容 UTF-8 偏移 → 显示文本 UTF-8 偏移（遮罩时按字符数换算）。
+    fn display_offset(&self, content_offset: usize) -> usize {
+        if self.secret {
+            let offset = content_offset.min(self.content.len());
+            self.content[..offset].chars().count() * MASK_CHAR.len_utf8()
+        } else {
+            content_offset
+        }
+    }
+
+    /// 显示文本 UTF-8 偏移 → 内容 UTF-8 偏移；落点按字符边界收敛。
+    fn content_offset_from_display(&self, display: &str, display_offset: usize) -> usize {
+        if !self.secret {
+            return display_offset;
+        }
+        let offset = display_offset.min(display.len());
+        let chars = display[..offset].chars().count();
+        self.content
+            .char_indices()
+            .nth(chars)
+            .map(|(index, _)| index)
+            .unwrap_or(self.content.len())
     }
 
     pub(crate) fn is_composing(&self) -> bool {
@@ -266,49 +365,68 @@ impl TextInput {
     }
 
     fn backspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            let previous = previous_boundary(&self.content, self.cursor_offset());
-            if previous == self.cursor_offset() {
-                window.play_system_bell();
-                return;
-            }
-            self.select_to(previous, window, cx);
+        if self.marked_range.is_some() || !self.selected_range.is_empty() {
+            self.apply_text_replacement(None, "", window, cx);
+            return;
         }
-        self.replace_text_in_range(None, "", window, cx);
+        let cursor = self.cursor_offset();
+        let previous = previous_boundary(&self.content, cursor);
+        if previous == cursor {
+            window.play_system_bell();
+            return;
+        }
+        let range = utf16_range_from_utf8(&self.content, &(previous..cursor));
+        self.apply_text_replacement(Some(range), "", window, cx);
     }
 
     fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            let next = next_boundary(&self.content, self.cursor_offset());
-            if next == self.cursor_offset() {
-                window.play_system_bell();
-                return;
-            }
-            self.select_to(next, window, cx);
+        if self.marked_range.is_some() || !self.selected_range.is_empty() {
+            self.apply_text_replacement(None, "", window, cx);
+            return;
         }
-        self.replace_text_in_range(None, "", window, cx);
+        let cursor = self.cursor_offset();
+        let next = next_boundary(&self.content, cursor);
+        if next == cursor {
+            window.play_system_bell();
+            return;
+        }
+        let range = utf16_range_from_utf8(&self.content, &(cursor..next));
+        self.apply_text_replacement(Some(range), "", window, cx);
     }
 
     fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        // 密码保留原始粘贴内容做控制字符检查；URL 与普通字段维持换行转空格。
+        if self.secret {
+            self.replace_text_in_range(None, &text, window, cx);
+        } else {
             self.replace_text_in_range(None, &text.replace('\n', " "), window, cx);
         }
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_owned(),
-            ));
+        // 密码字段绝不把明文写入剪贴板。
+        if self.secret || self.selected_range.is_empty() {
+            return;
         }
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            self.content[self.selected_range.clone()].to_owned(),
+        ));
     }
 
     fn cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_owned(),
-            ));
-            self.replace_text_in_range(None, "", window, cx);
+        if self.selected_range.is_empty() {
+            return;
+        }
+        // 先删后复制：删除被候选守卫拒绝时，剪贴板保持不变。
+        let selected = (!self.secret).then(|| self.content[self.selected_range.clone()].to_owned());
+        if !self.apply_text_replacement(None, "", window, cx) {
+            return;
+        }
+        if let Some(text) = selected {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 
@@ -354,7 +472,8 @@ impl TextInput {
         else {
             return 0;
         };
-        if line.text != self.content {
+        let display = self.display_text();
+        if line.text != display {
             return self.cursor_offset();
         }
         if position.y < bounds.top() {
@@ -364,9 +483,10 @@ impl TextInput {
             return self.content.len();
         }
         let local_x = (position.x - bounds.left()).as_f32() + self.scroll_x;
-        let line_width = line.x_for_index(self.content.len()).as_f32();
+        let line_width = line.x_for_index(display.len()).as_f32();
         let local_x = local_x.clamp(0.0, line_width);
-        line.closest_index_for_x(px(local_x))
+        let display_offset = line.closest_index_for_x(px(local_x));
+        self.content_offset_from_display(&display, display_offset)
     }
 
     /// 候选窗/选择服务在布局缺失时用的框内锚点。
@@ -393,6 +513,40 @@ impl TextInput {
     }
 }
 
+impl TextInput {
+    /// 统一候选/提交入口：守卫拒绝时返回 false，内容、选区、preedit、剪贴板调用方都不变。
+    fn apply_text_replacement(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.reject_control_chars(new_text, cx) {
+            return false;
+        }
+        let (content, selection) = replace_range(
+            &self.content,
+            range_utf16.as_ref(),
+            self.marked_range.as_ref(),
+            &self.selected_range,
+            new_text,
+        );
+        // 空 replacement 也要校验候选：删除分隔符可能把 path 里的 @ 变成 userinfo。
+        if self.url_paste_guard && self.reject_url_candidate(&content, cx) {
+            return false;
+        }
+        self.content = content.into();
+        self.selected_range = selection;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        self.emit_changed(cx);
+        cx.notify();
+        true
+    }
+}
+
 impl EntityInputHandler for TextInput {
     fn text_for_range(
         &mut self,
@@ -401,6 +555,10 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        // 密码字段不向平台导出周围明文；输入法只拿到选择/长度范围。
+        if self.secret {
+            return None;
+        }
         let range = utf8_range_from_utf16(&self.content, &range_utf16);
         actual_range.replace(utf16_range_from_utf8(&self.content, &range));
         Some(self.content[range].to_owned())
@@ -461,20 +619,7 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (content, selection) = replace_range(
-            &self.content,
-            range_utf16.as_ref(),
-            self.marked_range.as_ref(),
-            &self.selected_range,
-            new_text,
-        );
-        self.content = content.into();
-        self.selected_range = selection;
-        self.selection_reversed = false;
-        self.marked_range = None;
-        window.notify_text_input_changed(&self.focus_handle);
-        self.emit_changed(cx);
-        cx.notify();
+        self.apply_text_replacement(range_utf16, new_text, window, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -485,6 +630,9 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_control_chars(new_text, cx) {
+            return;
+        }
         let (content, selection, marked) = replace_and_mark_range(
             &self.content,
             range_utf16.as_ref(),
@@ -493,6 +641,10 @@ impl EntityInputHandler for TextInput {
             new_text,
             new_selected_range_utf16.as_ref(),
         );
+        // 空 replacement（IME 删除）同样要校验候选。
+        if self.url_paste_guard && self.reject_url_candidate(&content, cx) {
+            return;
+        }
         self.content = content.into();
         self.selected_range = selection;
         self.selection_reversed = false;
@@ -517,15 +669,18 @@ impl EntityInputHandler for TextInput {
         let Some(last_layout) = self.last_layout.as_ref() else {
             return Some(anchor);
         };
-        if last_layout.text != self.content {
+        let display = self.display_text();
+        if last_layout.text != display {
             return Some(anchor);
         }
 
         let range = utf8_range_from_utf16(&self.content, &range_utf16);
+        let start_display = self.display_offset(range.start);
+        let end_display = self.display_offset(range.end);
         let width = bounds.size.width.as_f32().max(1.0);
         let start =
-            (last_layout.x_for_index(range.start).as_f32() - self.scroll_x).clamp(0.0, width);
-        let end = (last_layout.x_for_index(range.end).as_f32() - self.scroll_x).clamp(0.0, width);
+            (last_layout.x_for_index(start_display).as_f32() - self.scroll_x).clamp(0.0, width);
+        let end = (last_layout.x_for_index(end_display).as_f32() - self.scroll_x).clamp(0.0, width);
         let (left, right) = if start <= end {
             (start, end)
         } else {
@@ -565,12 +720,14 @@ impl EntityInputHandler for TextInput {
         let Some(last_layout) = self.last_layout.as_ref() else {
             return Some(self.cursor_utf16());
         };
-        if last_layout.text != self.content {
+        let display = self.display_text();
+        if last_layout.text != display {
             return Some(self.cursor_utf16());
         }
-        let width = last_layout.x_for_index(self.content.len()).as_f32();
+        let width = last_layout.x_for_index(display.len()).as_f32();
         let local_x = ((position.x - bounds.left()).as_f32() + self.scroll_x).clamp(0.0, width);
-        let utf8_index = last_layout.closest_index_for_x(px(local_x));
+        let display_index = last_layout.closest_index_for_x(px(local_x));
+        let utf8_index = self.content_offset_from_display(&display, display_index);
         Some(utf16_offset(&self.content, utf8_index))
     }
 }
@@ -585,17 +742,21 @@ impl Render for TextInput {
         let element_id = self.element_id.clone();
         let debug_id = element_id.clone();
         let content_height = if is_search { 22.0 } else { 20.0 };
+        let display = self.display_text();
+        let role = if self.secret {
+            Role::PasswordInput
+        } else if is_search {
+            Role::SearchInput
+        } else {
+            Role::TextInput
+        };
         div()
             .id(element_id)
             .debug_selector(move || debug_id.to_string())
             .track_focus(&self.focus_handle)
-            .role(if is_search {
-                Role::SearchInput
-            } else {
-                Role::TextInput
-            })
+            .role(role)
             .aria_label(self.aria_label.clone())
-            .aria_value(self.content.clone())
+            .aria_value(display)
             .aria_placeholder(self.placeholder.clone())
             .w_full()
             .h_full()
@@ -612,7 +773,6 @@ impl Render for TextInput {
             .items_center()
             .gap(px(if is_search { SPACE_S } else { 0.0 }))
             .px(px(if is_search { 14.0 } else { 10.0 }))
-            .font_family(BODY_FAMILY)
             .text_size(px(BODY_SIZE))
             .line_height(px(20.))
             .text_color(color(p.on_surface))
@@ -707,8 +867,11 @@ impl Element for TextElement {
         }
         let input = self.input.read(cx);
         let content = input.content.clone();
+        let display = input.display_text();
         let selected_range = input.selected_range.clone();
-        let cursor = input.cursor_offset();
+        let selected_display =
+            input.display_offset(selected_range.start)..input.display_offset(selected_range.end);
+        let cursor = input.display_offset(input.cursor_offset().min(input.content.len()));
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
@@ -717,7 +880,7 @@ impl Element for TextElement {
                 color(input.palette.on_surface_variant),
             )
         } else {
-            (content, color(input.palette.on_surface))
+            (display, color(input.palette.on_surface))
         };
 
         let run = TextRun {
@@ -728,7 +891,11 @@ impl Element for TextElement {
             underline: None,
             strikethrough: None,
         };
-        let runs = if let Some(marked_range) = input.marked_range.as_ref() {
+        let marked_display = input
+            .marked_range
+            .as_ref()
+            .map(|range| input.display_offset(range.start)..input.display_offset(range.end));
+        let runs = if let Some(marked_range) = marked_display.as_ref() {
             vec![
                 TextRun {
                     len: marked_range.start,
@@ -762,7 +929,7 @@ impl Element for TextElement {
 
         let viewport_width = bounds.size.width.as_f32().max(1.0);
         let line_width = line.x_for_index(line.text.len()).as_f32();
-        let cursor_pos = line.x_for_index(cursor.min(input.content.len())).as_f32();
+        let cursor_pos = line.x_for_index(cursor).as_f32();
         // 预留完整 caret 宽度；窄视口下 caret 自身也收窄，cap 不会把它压到右边界外。
         let caret_width = 2.0_f32.min(viewport_width);
         let mut scroll = input.scroll_x;
@@ -776,7 +943,7 @@ impl Element for TextElement {
         let scroll_px = px(scroll);
 
         let accent = color(input.palette.primary);
-        let (selection, cursor) = if selected_range.is_empty() || input.content.is_empty() {
+        let (selection, cursor) = if selected_display.is_empty() || input.content.is_empty() {
             (
                 None,
                 Some(fill(
@@ -792,11 +959,11 @@ impl Element for TextElement {
                 Some(fill(
                     Bounds::from_corners(
                         point(
-                            bounds.left() + line.x_for_index(selected_range.start) - scroll_px,
+                            bounds.left() + line.x_for_index(selected_display.start) - scroll_px,
                             bounds.top(),
                         ),
                         point(
-                            bounds.left() + line.x_for_index(selected_range.end) - scroll_px,
+                            bounds.left() + line.x_for_index(selected_display.end) - scroll_px,
                             bounds.bottom(),
                         ),
                     ),
@@ -857,6 +1024,58 @@ impl Element for TextElement {
             input.scroll_x = scroll;
         });
     }
+}
+
+/// 服务器地址候选值的安全检查：userinfo、query、fragment 都不允许进入输入框。
+///
+/// 只检查这些明显位置，不声称能识别路径里的秘密；正常端口、IPv6 与部署子路径保留。
+pub(crate) fn sensitive_url_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return true;
+    }
+    // 兼容 scheme 后带任意数量正/反斜杠的写法；无 scheme 的 userinfo 也按整体前缀检查。
+    let mut rest = trimmed;
+    if let Some((scheme, after)) = trimmed.split_once(':')
+        && is_url_scheme(scheme)
+        && after.starts_with(['/', '\\'])
+    {
+        rest = after.trim_start_matches(['/', '\\']);
+    } else if rest.starts_with("//") || rest.starts_with("\\\\") {
+        rest = rest.trim_start_matches(['/', '\\']);
+    }
+    let authority = rest.split(['/', '\\']).next().unwrap_or_default();
+    authority.contains('@') || non_numeric_port_like(authority)
+}
+
+/// 拒绝 authority 里像 `user:pass` 的部分输入；正常端口与方括号 IPv6 保留。
+///
+/// 数字端口与 `user:123456` 无法区分，这里接受歧义（正常端口不应被误拒）。
+fn non_numeric_port_like(authority: &str) -> bool {
+    if authority.starts_with('[') {
+        // 未闭合的 IPv6 仍在输入中；含 @ 的候选已在前面被拒绝。
+        let Some(end) = authority.find(']') else {
+            return false;
+        };
+        let suffix = &authority[end + 1..];
+        return !(suffix.is_empty()
+            || suffix
+                .strip_prefix(':')
+                .is_some_and(|port| port.chars().all(|ch| ch.is_ascii_digit())));
+    }
+    match authority.split_once(':') {
+        None => false,
+        Some((_, port)) => !(port.is_empty() || port.chars().all(|ch| ch.is_ascii_digit())),
+    }
+}
+
+fn is_url_scheme(scheme: &str) -> bool {
+    let mut chars = scheme.chars();
+    chars.next().is_some_and(|ch| ch.is_ascii_alphabetic())
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
 }
 
 // ------------------------------------------------------------ UTF-16 与边界
@@ -1098,6 +1317,558 @@ mod gpui_view_tests {
             && rect.right().as_f32() <= bounds.right().as_f32() + 0.5
             && rect.top().as_f32() >= bounds.top().as_f32() - 0.5
             && rect.bottom().as_f32() <= bounds.bottom().as_f32() + 0.5
+    }
+
+    fn open_secret(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Harness>, Entity<TextInput>, &mut VisualTestContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            let input = cx.new(|cx| {
+                TextInput::field_secret("secret-field", "密码", "密码", Palette::DARK, cx)
+            });
+            let handle = input.read(cx).focus_handle().clone();
+            window.focus(&handle, cx);
+            Harness { input, focus }
+        });
+        let input = cx.update(|_, app| view.read(app).input.clone());
+        (view, input, cx)
+    }
+
+    fn open_url_guard(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Harness>, Entity<TextInput>, &mut VisualTestContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            let input = cx.new(|cx| {
+                TextInput::field("url-field", "服务器", "", "服务器", Palette::DARK, cx)
+                    .with_url_paste_guard()
+            });
+            let handle = input.read(cx).focus_handle().clone();
+            window.focus(&handle, cx);
+            Harness { input, focus }
+        });
+        let input = cx.update(|_, app| view.read(app).input.clone());
+        (view, input, cx)
+    }
+
+    #[gpui::test]
+    fn secret_field_masks_display_and_platform_reads(cx: &mut TestAppContext) {
+        let (_view, input, cx) = open_secret(cx);
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.replace_text_in_range(None, "a水😀b", window, cx);
+            });
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let (text, display, layout_text) = cx.update(|_, app| {
+            let input = input.read(app);
+            (
+                input.text().to_owned(),
+                input.display_text().to_string(),
+                input
+                    .last_layout
+                    .as_ref()
+                    .map(|layout| layout.text.to_string()),
+            )
+        });
+        assert!(text == "a水😀b", "内部仍是真实 UTF-8");
+        assert!(display == "••••", "显示应为四个遮罩字形");
+        assert!(layout_text.is_some_and(|layout| layout == "••••"));
+        assert!(!display.contains('水') && !display.contains('😀'));
+
+        // 平台周围文本读取不返回明文。
+        let read = cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                let mut actual = None;
+                let text = input.text_for_range(0..5, &mut actual, window, cx);
+                (text, actual)
+            })
+        });
+        assert!(read.0.is_none(), "密码字段不得向平台导出明文");
+
+        // UTF-16 选择范围仍可用；显示偏移按遮罩字形换算。
+        let (utf16, start_display, end_display) = cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.set_selected_text_range(1..4, window, cx);
+                let utf16 = input.selected_text_range(false, window, cx).unwrap().range;
+                (
+                    utf16,
+                    input.display_offset(input.selected_range.start),
+                    input.display_offset(input.selected_range.end),
+                )
+            })
+        });
+        assert_eq!(utf16, 1..4);
+        assert_eq!((start_display, end_display), (3, 9));
+
+        // 显示偏移能安全回到内容边界（ASCII/CJK/emoji）。
+        for (content_offset, display_offset) in [(0, 0), (1, 3), (4, 6), (8, 9), (9, 12)] {
+            let mapped = cx.update(|_, app| {
+                let input = input.read(app);
+                let display = input.display_text();
+                (
+                    input.display_offset(content_offset),
+                    input.content_offset_from_display(&display, display_offset),
+                )
+            });
+            assert_eq!(mapped, (display_offset, content_offset));
+        }
+    }
+
+    #[gpui::test]
+    fn secret_field_never_copies_or_cuts_to_clipboard(cx: &mut TestAppContext) {
+        let (_view, input, cx) = open_secret(cx);
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.replace_text_in_range(None, "p 水😀", window, cx);
+                input.set_selected_text_range(0..5, window, cx);
+            });
+        });
+        cx.update(|_, app| {
+            app.write_to_clipboard(ClipboardItem::new_string("sentinel".to_owned()))
+        });
+        cx.update(|_, app| {
+            input.update(app, |input, cx| input.copy(cx));
+        });
+        let clipboard = cx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()));
+        assert!(
+            clipboard.as_deref() == Some("sentinel"),
+            "密码 copy 不得写入剪贴板"
+        );
+
+        cx.update(|window, app| {
+            input.update(app, |input, cx| input.cut(window, cx));
+        });
+        let clipboard = cx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()));
+        let text = cx.update(|_, app| input.read(app).text().to_owned());
+        assert!(
+            clipboard.as_deref() == Some("sentinel"),
+            "密码 cut 不得写入剪贴板"
+        );
+        assert!(text.is_empty(), "cut 仍应删除选中的密码字符");
+    }
+
+    #[gpui::test]
+    fn secret_field_masks_ime_marked_range(cx: &mut TestAppContext) {
+        let (_view, input, cx) = open_secret(cx);
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "周", Some(1..1), window, cx);
+            });
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let (display, marked) = cx.update(|_, app| {
+            let input = input.read(app);
+            let display = input.display_text().to_string();
+            let marked = input
+                .marked_range
+                .as_ref()
+                .map(|range| input.display_offset(range.start)..input.display_offset(range.end));
+            (display, marked)
+        });
+        assert!(display == "•");
+        assert!(marked == Some(0..3), "marked 范围按遮罩字形映射");
+    }
+
+    #[gpui::test]
+    fn url_paste_guard_rejects_sensitive_text_before_display(cx: &mut TestAppContext) {
+        let (_view, input, cx) = open_url_guard(cx);
+        let rejected = Rc::new(Cell::new(0));
+        let counter = rejected.clone();
+        let _sub = cx.update(|_, app| {
+            input.update(app, |_, cx| {
+                cx.subscribe_self(move |_, _: &PasteRejected, _| {
+                    counter.set(counter.get() + 1);
+                })
+            })
+        });
+
+        for sensitive in [
+            "https://user:secret@music.example.com/library",
+            "https://music.example.com/library?token=abc",
+            "https://music.example.com/library#frag",
+        ] {
+            cx.update(|_, app| {
+                app.write_to_clipboard(ClipboardItem::new_string(sensitive.to_owned()))
+            });
+            cx.update(|window, app| {
+                input.update(app, |input, cx| input.paste(window, cx));
+            });
+            let text = cx.update(|_, app| input.read(app).text().to_owned());
+            assert!(text.is_empty(), "敏感粘贴不得进入输入内容");
+        }
+        assert_eq!(rejected.get(), 3, "每次拒绝都应通知界面");
+
+        cx.update(|_, app| {
+            app.write_to_clipboard(ClipboardItem::new_string(
+                "https://music.example.com/team/navidrome".to_owned(),
+            ))
+        });
+        cx.update(|window, app| {
+            input.update(app, |input, cx| input.paste(window, cx));
+        });
+        let text = cx.update(|_, app| input.read(app).text().to_owned());
+        assert_eq!(text, "https://music.example.com/team/navidrome");
+        assert_eq!(rejected.get(), 3, "正常部署子路径应允许");
+    }
+
+    #[test]
+    fn sensitive_url_detection_covers_userinfo_query_fragment_and_partials() {
+        for bad in [
+            "https://user:pass@music.example.com/navidrome",
+            "https://music.example.com/?token=1",
+            "https://music.example.com/#token",
+            "u:dummy@host",
+            r"https:\\u:dummy@host",
+            "//u:dummy@host",
+            "https://user:dummy",
+            "user:dummy",
+            "https://host:abc",
+        ] {
+            assert!(sensitive_url_value(bad), "应拒绝敏感候选地址");
+        }
+        for good in [
+            "https://music.example.com/team/navidrome",
+            "http://10.0.0.2:4533",
+            "https://[::1]:4533/team",
+            "https://music.example.com/team@navidrome",
+            "/team@navidrome",
+            "https://host:4533",
+            "https://host:",
+            "https://host:45",
+            "https://[",
+            "https://[::1",
+            "",
+        ] {
+            assert!(!sensitive_url_value(good), "不应误拒正常地址");
+        }
+    }
+
+    #[gpui::test]
+    fn url_guard_checks_full_candidate_for_every_write_path(cx: &mut TestAppContext) {
+        let (_view, input, cx) = open_url_guard(cx);
+        let rejected = Rc::new(Cell::new(0));
+        let counter = rejected.clone();
+        let _sub = cx.update(|_, app| {
+            input.update(app, |_, cx| {
+                cx.subscribe_self(move |_, _: &PasteRejected, _| {
+                    counter.set(counter.get() + 1);
+                })
+            })
+        });
+
+        // 先合法写入 scheme，再分段粘贴 userinfo 片段。
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.replace_text_in_range(None, "https://", window, cx);
+            });
+        });
+        cx.update(|_, app| {
+            app.write_to_clipboard(ClipboardItem::new_string("u:dummy@host".to_owned()))
+        });
+        cx.update(|window, app| {
+            input.update(app, |input, cx| input.paste(window, cx));
+        });
+        let (text, selection) = cx.update(|_, app| {
+            let input = input.read(app);
+            (input.text().to_owned(), input.selected_range.clone())
+        });
+        assert!(text == "https://", "分段粘贴不得进入内容");
+        assert!(selection == (8..8), "拒绝后应保留原选区");
+        assert_eq!(rejected.get(), 1);
+
+        // 更细的分段：先粘 `u:dummy`（无 @ 也拒绝），再粘 `@host`。
+        for fragment in ["u:dummy", "@host"] {
+            cx.update(|_, app| {
+                app.write_to_clipboard(ClipboardItem::new_string(fragment.to_owned()))
+            });
+            cx.update(|window, app| {
+                input.update(app, |input, cx| input.paste(window, cx));
+            });
+        }
+        let (text, selection) = cx.update(|_, app| {
+            let input = input.read(app);
+            (input.text().to_owned(), input.selected_range.clone())
+        });
+        assert!(text == "https://", "分段 userinfo 不得进入内容");
+        assert!(selection == (8..8));
+        assert_eq!(rejected.get(), 3);
+
+        // IME 预编辑 / commit。
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "u:dummy@host", Some(0..1), window, cx);
+            });
+        });
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.replace_text_in_range(Some(8..8), "u:dummy@host", window, cx);
+            });
+        });
+        let (text, marked) = cx.update(|_, app| {
+            let input = input.read(app);
+            (input.text().to_owned(), input.marked_range.clone())
+        });
+        assert!(text == "https://", "IME 写入不得进入内容");
+        assert!(marked.is_none(), "拒绝后不应留下预编辑");
+        assert_eq!(rejected.get(), 5);
+
+        // AX SetValue / ReplaceSelectedText。
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.set_value("https://u:dummy@host", window, cx);
+                input.set_selected_text_range(0..8, window, cx);
+                input.replace_selected_text("https://u:dummy@host", window, cx);
+            });
+        });
+        let text = cx.update(|_, app| input.read(app).text().to_owned());
+        assert!(text == "https://", "AX 覆盖不得进入内容");
+        assert_eq!(rejected.get(), 7);
+
+        // 正常部署子路径与端口/IPv6 仍可写入。
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.replace_text_in_range(
+                    Some(8..8),
+                    "music.example.com:4533/team/navidrome",
+                    window,
+                    cx,
+                );
+            });
+        });
+        let text = cx.update(|_, app| input.read(app).text().to_owned());
+        assert_eq!(text, "https://music.example.com:4533/team/navidrome");
+        assert_eq!(rejected.get(), 7);
+    }
+
+    #[gpui::test]
+    fn url_guard_checks_empty_replacement_and_keeps_selection(cx: &mut TestAppContext) {
+        let (_view, input, cx) = open_url_guard(cx);
+        let rejected = Rc::new(Cell::new(0));
+        let counter = rejected.clone();
+        let _sub = cx.update(|_, app| {
+            input.update(app, |_, cx| {
+                cx.subscribe_self(move |_, _: &PasteRejected, _| {
+                    counter.set(counter.get() + 1);
+                })
+            })
+        });
+
+        let original = "https://music.example/stream-token@other.example";
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.replace_text_in_range(None, original, window, cx);
+            });
+        });
+        let slash = original.find("/stream").expect("path separator");
+        let slash_utf16 = utf16_offset(original, slash);
+        let len_utf16 = original.encode_utf16().count();
+
+        // 普通 Delete：光标在分隔符前，删除后会把路径里的 @ 变成 userinfo。
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.set_selected_text_range(slash_utf16..slash_utf16, window, cx);
+                input.delete(window, cx);
+            });
+        });
+        let (text, selection) = cx.update(|_, app| {
+            let input = input.read(app);
+            (input.text().to_owned(), input.selected_range.clone())
+        });
+        assert!(text == original, "拒绝后应保留原值");
+        assert_eq!(selection, slash..slash, "拒绝后应保留原光标");
+        assert_eq!(rejected.get(), 1);
+
+        // 普通 Backspace：光标在分隔符后，同样整次拒绝。
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.set_selected_text_range(slash_utf16 + 1..slash_utf16 + 1, window, cx);
+                input.backspace(window, cx);
+            });
+        });
+        let (text, selection) = cx.update(|_, app| {
+            let input = input.read(app);
+            (input.text().to_owned(), input.selected_range.clone())
+        });
+        assert!(text == original);
+        assert_eq!(selection, slash + 1..slash + 1);
+        assert_eq!(rejected.get(), 2);
+
+        // 选区删除（空 replacement）同样校验候选。
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.set_selected_text_range(slash_utf16..slash_utf16 + 1, window, cx);
+                input.replace_text_in_range(None, "", window, cx);
+            });
+        });
+        let (text, selection) = cx.update(|_, app| {
+            let input = input.read(app);
+            (input.text().to_owned(), input.selected_range.clone())
+        });
+        assert!(text == original);
+        assert_eq!(selection, slash..slash + 1);
+        assert_eq!(rejected.get(), 3);
+
+        // IME 删除（marked 路径＋空 replacement）。
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.replace_and_mark_text_in_range(
+                    Some(slash_utf16..slash_utf16 + 1),
+                    "",
+                    None,
+                    window,
+                    cx,
+                );
+            });
+        });
+        let (text, selection, marked) = cx.update(|_, app| {
+            let input = input.read(app);
+            (
+                input.text().to_owned(),
+                input.selected_range.clone(),
+                input.marked_range.clone(),
+            )
+        });
+        assert!(text == original);
+        assert_eq!(selection, slash..slash + 1);
+        assert!(marked.is_none());
+        assert_eq!(rejected.get(), 4);
+
+        // Cut：删除先被拒绝时不得改动剪贴板。
+        cx.update(|_, app| {
+            app.write_to_clipboard(ClipboardItem::new_string("sentinel".to_owned()))
+        });
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.set_selected_text_range(slash_utf16..slash_utf16 + 1, window, cx);
+                input.cut(window, cx);
+            });
+        });
+        let (text, selection) = cx.update(|_, app| {
+            let input = input.read(app);
+            (input.text().to_owned(), input.selected_range.clone())
+        });
+        let clipboard = cx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()));
+        assert!(text == original, "被拒的 Cut 不得删除内容");
+        assert_eq!(selection, slash..slash + 1);
+        assert!(
+            clipboard.as_deref() == Some("sentinel"),
+            "被拒的 Cut 不得复制"
+        );
+        assert_eq!(rejected.get(), 5);
+
+        // 普通删除仍可用：删掉末尾字符不会形成 userinfo。
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.set_selected_text_range(len_utf16 - 1..len_utf16, window, cx);
+                input.replace_text_in_range(None, "", window, cx);
+            });
+        });
+        let text = cx.update(|_, app| input.read(app).text().to_owned());
+        assert!(
+            text.as_str() == &original[..original.len() - 1],
+            "安全删除应继续成功"
+        );
+
+        // 整字段清空仍可用。
+        let len_utf16 = text.encode_utf16().count();
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.set_selected_text_range(0..len_utf16, window, cx);
+                input.replace_text_in_range(None, "", window, cx);
+            });
+        });
+        let (text, selection) = cx.update(|_, app| {
+            let input = input.read(app);
+            (input.text().to_owned(), input.selected_range.clone())
+        });
+        assert!(text.is_empty(), "整字段清空应成功");
+        assert_eq!(selection, 0..0);
+
+        // 成功 Cut 仍先删除再复制。
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.replace_text_in_range(None, "abc", window, cx);
+                input.set_selected_text_range(0..1, window, cx);
+                input.cut(window, cx);
+            });
+        });
+        let text = cx.update(|_, app| input.read(app).text().to_owned());
+        let clipboard = cx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(text, "bc");
+        assert!(clipboard.as_deref() == Some("a"));
+    }
+
+    #[gpui::test]
+    fn secret_field_rejects_control_chars_atomically(cx: &mut TestAppContext) {
+        let (_view, input, cx) = open_secret(cx);
+        let rejected = Rc::new(Cell::new(0));
+        let counter = rejected.clone();
+        let _sub = cx.update(|_, app| {
+            input.update(app, |_, cx| {
+                cx.subscribe_self(move |_, _: &SecretRejected, _| {
+                    counter.set(counter.get() + 1);
+                })
+            })
+        });
+
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.replace_text_in_range(None, "abc", window, cx);
+                input.set_selected_text_range(1..2, window, cx);
+            });
+        });
+
+        // 粘贴换行：整次拒绝，保留原值与选区。
+        cx.update(|_, app| app.write_to_clipboard(ClipboardItem::new_string("x\ny".to_owned())));
+        cx.update(|window, app| {
+            input.update(app, |input, cx| input.paste(window, cx));
+        });
+        // IME 预编辑 Tab。
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "\t", Some(0..1), window, cx);
+            });
+        });
+        // AX SetValue / ReplaceSelectedText。
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.set_value("a\nb", window, cx);
+                input.replace_selected_text("a\tb", window, cx);
+            });
+        });
+        // 其它控制字符（BEL）同样整次拒绝。
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.replace_text_in_range(Some(3..3), "a\u{7}b", window, cx);
+            });
+        });
+        let (text, selection, marked) = cx.update(|_, app| {
+            let input = input.read(app);
+            (
+                input.text().to_owned(),
+                input.selected_range.clone(),
+                input.marked_range.clone(),
+            )
+        });
+        assert!(text == "abc", "非法控制字符不得改写密码");
+        assert!(selection == (1..2), "拒绝后应保留原选区");
+        assert!(marked.is_none());
+        assert_eq!(rejected.get(), 5);
+
+        // 正常空格/CJK/emoji 仍允许。
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.replace_text_in_range(Some(3..3), " 水😀 ", window, cx);
+            });
+        });
+        let text = cx.update(|_, app| input.read(app).text().to_owned());
+        assert!(text == "abc 水😀 ");
+        assert_eq!(rejected.get(), 5);
     }
 
     #[gpui::test]

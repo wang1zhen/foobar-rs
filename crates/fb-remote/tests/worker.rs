@@ -1,8 +1,10 @@
 //! Worker tests against a mocked server; no real Navidrome required.
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use fb_remote::{Auth, RemoteCommand, RemoteEvent, RemoteHandle, RemoteOperation};
+use fb_core::{Availability, Transfer};
+use fb_remote::{part_path, Auth, RemoteCommand, RemoteEvent, RemoteHandle, RemoteOperation};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path, query_param};
@@ -519,6 +521,7 @@ async fn download_writes_audio_file_and_reports_bytes() {
         id: "s1".into(),
         dest: dest.clone(),
         format: None,
+        progress: Default::default(),
     });
     match next_event(&handle).await {
         RemoteEvent::Downloaded {
@@ -575,6 +578,7 @@ async fn download_rejects_error_documents_without_writing() {
             id: id.into(),
             dest: dest.clone(),
             format: None,
+            progress: Default::default(),
         });
         match next_event(&handle).await {
             RemoteEvent::Error {
@@ -625,6 +629,7 @@ async fn download_reports_http_error_without_writing() {
         id: "s1".into(),
         dest: dest.clone(),
         format: None,
+        progress: Default::default(),
     });
     match next_event(&handle).await {
         RemoteEvent::Error {
@@ -743,6 +748,7 @@ async fn download_and_scrobble_before_connect_report_not_connected() {
         id: "s1".into(),
         dest: dest.clone(),
         format: None,
+        progress: Default::default(),
     });
     match next_event(&handle).await {
         RemoteEvent::Error {
@@ -833,6 +839,7 @@ async fn download_replies_carry_request_so_stale_results_differ() {
         id: "s1".into(),
         dest: old_dest.clone(),
         format: None,
+        progress: Default::default(),
     });
     match next_event(&handle).await {
         RemoteEvent::Error {
@@ -861,6 +868,7 @@ async fn download_replies_carry_request_so_stale_results_differ() {
         id: "s1".into(),
         dest: new_dest.clone(),
         format: None,
+        progress: Default::default(),
     });
     match next_event(&handle).await {
         RemoteEvent::Downloaded {
@@ -928,5 +936,131 @@ async fn scrobble_failure_reports_request_and_operation() {
         }
         other => panic!("unexpected event: {other:?}"),
     }
+    handle.shutdown();
+}
+
+/// Serves a chunked audio response that sends one chunk and then stalls.
+async fn stalling_audio_server(first: &'static [u8]) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut request = vec![0; 4096];
+                let read = socket.read(&mut request).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                if request.contains("/rest/stream") {
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: audio/flac\r\nContent-Length: 1000000\r\n\r\n";
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(first).await;
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                } else {
+                    let body = r#"{"subsonic-response":{"status":"ok","version":"1.16.1","openSubsonicExtensions":[],"albumList2":{"album":[]}}}"#;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                }
+            });
+        }
+    });
+    format!("http://{address}")
+}
+
+#[tokio::test]
+async fn browsing_continues_during_a_download_and_cancel_cleans_up() {
+    // More than the 8 KiB prefix, so the first chunk reaches the file.
+    static AUDIO: [u8; 16 * 1024] = [7; 16 * 1024];
+    let url = stalling_audio_server(&AUDIO).await;
+    let mut handle = RemoteHandle::spawn().unwrap();
+    handle.send(RemoteCommand::Connect {
+        session: 1,
+        url,
+        auth: Auth::api_key("secret-key"),
+    });
+    assert!(matches!(
+        next_event(&handle).await,
+        RemoteEvent::Connected { .. }
+    ));
+
+    let dir = TempDir::new().unwrap();
+    let dest = dir.path().join("track.flac");
+    let progress = Arc::new(Transfer::default());
+    handle.send(RemoteCommand::Download {
+        session: 1,
+        request: 1,
+        id: "s1".into(),
+        dest: dest.clone(),
+        format: None,
+        progress: Arc::clone(&progress),
+    });
+    for _ in 0..500 {
+        if progress.written() == AUDIO.len() as u64 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(std::fs::read(part_path(&dest)).unwrap(), AUDIO);
+
+    handle.send(RemoteCommand::ListAlbums {
+        session: 1,
+        offset: 0,
+        limit: 10,
+    });
+    assert!(matches!(
+        next_event(&handle).await,
+        RemoteEvent::Albums { .. }
+    ));
+
+    handle.send(RemoteCommand::CancelDownloads);
+    let waiting = Arc::clone(&progress);
+    let outcome = tokio::task::spawn_blocking(move || waiting.wait_past(u64::MAX))
+        .await
+        .unwrap();
+    assert_eq!(outcome, Availability::Failed);
+    for _ in 0..100 {
+        if !part_path(&dest).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!part_path(&dest).exists() && !dest.exists());
+    assert!(handle.try_recv().is_none(), "cancelling is silent");
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn cover_art_is_fetched_and_error_documents_are_ignored() {
+    let server = MockServer::start().await;
+    let mut handle = connected_worker(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/rest/getCoverArt"))
+        .and(query_param("id", "bad"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(XML_ERROR, "text/xml"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/getCoverArt"))
+        .and(query_param("id", "al-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(b"\x89PNGdata".to_vec(), "image/png"))
+        .mount(&server)
+        .await;
+    for id in ["bad", "al-1"] {
+        handle.send(RemoteCommand::CoverArt {
+            session: 3,
+            id: id.into(),
+        });
+    }
+    match next_event(&handle).await {
+        RemoteEvent::CoverArt { session, id, data } => {
+            assert_eq!((session, id.as_str()), (3, "al-1"));
+            assert_eq!(data, b"\x89PNGdata");
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    assert!(handle.try_recv().is_none());
     handle.shutdown();
 }

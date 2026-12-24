@@ -1,26 +1,41 @@
-//! GPUI 预览入口（`--gpui`，opt-in）：本地媒体库 + 播放栏。
+//! GPUI 窗口壳：打开主窗口并做宿主装配。
 //!
-//! 默认仍是 eframe/egui 壳。这里只做宿主装配：模型从 [`App`](crate::App) 推到
-//! `fb_ui::gpui_view`，用户动作和偏好提交再落回同一套后端逻辑。托盘、系统媒体
-//! 控制、NowPlaying/MPRIS、远程/插件界面本批明确不注册。
+//! 模型从 [`App`](crate::App) 推到 `fb_ui::gpui_view`，用户动作和偏好提交再落回
+//! 同一套后端逻辑；系统媒体键与托盘在窗口创建成功后接入。
 
-use std::{error::Error, rc::Rc, time::Duration};
+use std::{
+    error::Error,
+    rc::Rc,
+    sync::{
+        Arc,
+        mpsc::{self, Receiver},
+    },
+    time::Duration,
+};
 
-use fb_ui::gpui_view::{GpuiView, PreferencesChanged, ViewAction};
+use fb_ui::{
+    UiAction,
+    gpui_view::{GpuiView, PreferencesChanged, ViewAction},
+};
 use gpui::{
     App as GpuiApp, Application, Bounds, Context, Entity, Platform, Render, Subscription, Task,
     TitlebarOptions, Window, WindowBounds, WindowOptions, prelude::*, px, size,
 };
+use souvlaki::{MediaControlEvent, MediaControls, PlatformConfig};
 
-use crate::{App, Dirs};
+use crate::{
+    App, Dirs,
+    credentials::{CredentialRequest, keychain_url},
+    tray,
+};
 
-/// 轮询间隔与 legacy 的 200ms 重绘节奏一致。
+/// 后端轮询间隔。
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const WINDOW_SIZE: [f32; 2] = [1280.0, 800.0];
 const APP_ID: &str = "io.github.wang1zhen.foobar-rs";
 
-/// 跑 GPUI 预览主循环。返回后由 `main` 决定退出码。
-pub(crate) fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
+/// 运行主循环，直到应用退出。
+pub(crate) fn run() {
     Application::with_platform(platform()).run(move |cx: &mut GpuiApp| {
         let bounds = Bounds::centered(None, size(px(WINDOW_SIZE[0]), px(WINDOW_SIZE[1])), cx);
         if let Err(err) = cx.open_window(
@@ -35,6 +50,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
                     ..Default::default()
                 }),
                 app_id: Some(APP_ID.to_owned()),
+                icon: Some(Arc::new(crate::app_icon())),
                 ..Default::default()
             },
             move |window, cx| {
@@ -43,21 +59,27 @@ pub(crate) fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
                 let app = match start_host() {
                     Ok(app) => app,
                     Err(err) => {
-                        eprintln!("GPUI 预览启动失败：{err}");
+                        eprintln!("启动失败：{err}");
                         std::process::exit(1);
                     }
                 };
-                cx.new(|cx| PreviewHost::new(app, window, cx))
+                let mut app = app;
+                // 窗口已存在才接入系统媒体键/托盘；测试直接构造 Shell 不经过这里。
+                app.attach_media_controls(create_media_controls(window));
+                app.attach_tray();
+                app.sync_hotkeys();
+                // 让 attach 期间的降级提示立即进入首帧模型。
+                let _ = app.sync_model();
+                cx.new(|cx| Shell::new(app, window, cx))
             },
         ) {
             // 走到这里时还没有任何窗口/未保存状态；直接以非零退出码暴露失败。
             // 不能用 `cx.quit()`：Linux 在 launch 回调里调用它不会阻止随后的
             // event loop 启动，进程会一直挂着。
-            eprintln!("GPUI 预览打开窗口失败：{err}");
+            eprintln!("打开窗口失败：{err}");
             std::process::exit(1);
         }
     });
-    Ok(())
 }
 
 /// 开窗成功后才可调用的宿主初始化：目录、媒体库、worker 与首次扫描/插件加载。
@@ -68,15 +90,59 @@ fn start_host() -> Result<App, Box<dyn Error + Send + Sync>> {
     Ok(app)
 }
 
+/// 用当前 GPUI 窗口的原始句柄接入 souvlaki；失败由 App 的统一退化逻辑记录。
+fn create_media_controls(
+    window: &Window,
+) -> Result<(MediaControls, Receiver<MediaControlEvent>), String> {
+    if !crate::media_controls_available() {
+        return Err("没有可用的系统媒体控制后端".into());
+    }
+    let hwnd = platform_hwnd(window);
+    #[cfg(target_os = "windows")]
+    if hwnd.is_none() {
+        return Err("无法获取窗口句柄".into());
+    }
+    let mut controls = MediaControls::new(PlatformConfig {
+        display_name: "foobar-rs",
+        dbus_name: "io.github.wang1zhen.foobar-rs",
+        hwnd,
+    })
+    .map_err(|err| err.to_string())?;
+    let (tx, rx) = mpsc::channel();
+    controls
+        .attach(move |event| {
+            // GPUI 由 200ms weak task 轮询，不需要媒体键回调主动唤醒界面。
+            let _ = tx.send(event);
+        })
+        .map_err(|err| err.to_string())?;
+    Ok((controls, rx))
+}
+
+#[cfg(target_os = "windows")]
+fn platform_hwnd(window: &Window) -> Option<*mut std::ffi::c_void> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as *mut std::ffi::c_void),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn platform_hwnd(_window: &Window) -> Option<*mut std::ffi::c_void> {
+    None
+}
+
 /// 窗口根视图：持后端、视图实体、订阅和轮询任务。
 ///
 /// 轮询任务只持 `WeakEntity`，并由本实体持有 `Task`；窗口关闭 → 根视图释放 →
 /// 任务 drop，定时器随之停止。
-struct PreviewHost {
+struct Shell {
     app: App,
     view: Entity<GpuiView>,
     _subscriptions: [Subscription; 2],
     _poll: Task<()>,
+    /// App 退出前同步释放 souvlaki HWND/托盘句柄；只在真正退出时触发。
+    _quit_sub: Subscription,
     #[cfg(test)]
     ticks: Rc<std::cell::Cell<u32>>,
     #[cfg(test)]
@@ -85,7 +151,7 @@ struct PreviewHost {
     actions: u32,
 }
 
-impl PreviewHost {
+impl Shell {
     fn new(app: App, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut app = app;
         // 初始模型直接交给视图；之后宿主缓冲区只保留动态字段。
@@ -123,11 +189,22 @@ impl PreviewHost {
                 }
             }
         });
+        // Windows 的 SMTC 持有 HWND：必须在窗口销毁/App 退出前同步 drop 媒体控制。
+        let quit_sub = cx.on_app_quit(|host, _cx| {
+            host.release_desktop();
+            std::future::ready(())
+        });
+        let close_host = cx.weak_entity();
+        window.on_window_should_close(&*cx, move |_window, cx| {
+            close_host.update(cx, |host, _| host.release_desktop()).ok();
+            true
+        });
         Self {
             app,
             view,
             _subscriptions: [action_sub, prefs_sub],
             _poll: poll,
+            _quit_sub: quit_sub,
             #[cfg(test)]
             ticks: Rc::new(std::cell::Cell::new(0)),
             #[cfg(test)]
@@ -137,17 +214,124 @@ impl PreviewHost {
         }
     }
 
-    /// drain 共享 worker，保持 legacy 的顺序（托盘/媒体控制本批不注册）。
-    fn tick(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    /// 在窗口/App 销毁前同步释放系统媒体控制与托盘句柄（幂等）。
+    fn release_desktop(&mut self) {
+        self.app.hotkeys = None;
+        self.app.media = None;
+        self.app.media_rx = None;
+        self.app.tray_handle = None;
+        self.app.tray_rx = None;
+        self.app.tray_last_state = None;
+    }
+
+    /// drain 各 worker，再把状态推给视图、托盘和系统媒体控制。
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(test)]
         self.ticks.set(self.ticks.get() + 1);
         self.app.poll_plugins();
+        self.poll_tray(window, cx);
         self.app.poll_audio();
         self.app.poll_scan();
+        self.app.poll_covers();
         self.app.poll_convert();
+        self.app.poll_dialog();
         self.app.poll_remote();
+        self.app.poll_media();
+        self.app.poll_hotkeys();
+        self.run_credential_requests(cx);
         self.app.update_position();
         self.push_model(cx);
+        self.sync_tray();
+        self.app.sync_media_controls();
+    }
+
+    /// 把宿主排队的钥匙串操作交给平台；解锁提示可能要等用户，因此全部异步。
+    fn run_credential_requests(&mut self, cx: &mut Context<Self>) {
+        for request in std::mem::take(&mut self.app.credential_requests) {
+            match request {
+                CredentialRequest::Load { server } => {
+                    let task = cx.read_credentials(&keychain_url(&server));
+                    cx.spawn(async move |host, cx| {
+                        let result = task
+                            .await
+                            .map(|found| found.map(|(_, secret)| secret))
+                            .map_err(|err| err.to_string());
+                        host.update(cx, |host, _| host.app.credentials_loaded(&server, result))
+                    })
+                    .detach();
+                }
+                CredentialRequest::Save { server, login } => {
+                    // Linux 按地址加用户名区分条目；先删旧的，换用户名后不会留下两份。
+                    let url = keychain_url(&server);
+                    let delete = cx.delete_credentials(&url);
+                    cx.spawn(async move |host, cx| {
+                        let _ = delete.await;
+                        let write = cx.update(|cx| {
+                            cx.write_credentials(&url, login.account(), &login.to_secret())
+                        });
+                        let result = write.await.map_err(|err| err.to_string());
+                        host.update(cx, |host, _| host.app.credentials_saved(server, result))
+                    })
+                    .detach();
+                }
+                CredentialRequest::Forget { server } => {
+                    let task = cx.delete_credentials(&keychain_url(&server));
+                    cx.spawn(async move |host, cx| {
+                        if let Err(err) = task.await {
+                            host.update(cx, |host, _| {
+                                host.app.status =
+                                    Some(format!("系统钥匙串里的旧凭据未能删除：{err}"));
+                            })
+                            .ok();
+                        }
+                    })
+                    .detach();
+                }
+            }
+        }
+    }
+
+    fn poll_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut commands = Vec::new();
+        let mut disconnected = false;
+        if let Some(receiver) = &self.app.tray_rx {
+            loop {
+                match receiver.try_recv() {
+                    Ok(command) => commands.push(command),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.app.tray_rx = None;
+            self.app.tray_handle = None;
+            self.app.tray_last_state = None;
+        }
+        for command in commands {
+            match command {
+                tray::TrayCommand::TogglePlay => self.app.handle_action(UiAction::TogglePlay),
+                tray::TrayCommand::Next => self.app.handle_action(UiAction::Next),
+                tray::TrayCommand::Previous => self.app.handle_action(UiAction::Previous),
+                tray::TrayCommand::Stop => self.app.handle_action(UiAction::Stop),
+                tray::TrayCommand::Show => window.activate_window(),
+                tray::TrayCommand::Quit => cx.quit(),
+            }
+        }
+    }
+
+    fn sync_tray(&mut self) {
+        let Some(handle) = &self.app.tray_handle else {
+            return;
+        };
+        let state = tray::tray_state_from_playback(&self.app.playback.snapshot());
+        if self.app.tray_last_state.as_ref() != Some(&state) {
+            tray::update(handle, state.clone());
+            self.app.tray_last_state = Some(state);
+        }
     }
 
     /// 把宿主模型推给视图：静态部分只在 generation 变化时移动，动态字段逐一
@@ -212,7 +396,7 @@ fn update_if_changed<T: PartialEq + Clone>(dst: &mut T, src: &T, changed: &mut b
     }
 }
 
-impl Render for PreviewHost {
+impl Render for Shell {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         self.renders.set(self.renders.get() + 1);
@@ -284,7 +468,7 @@ mod tests {
         }
     }
 
-    fn tracks_in_view(handle: &gpui::WindowHandle<PreviewHost>, cx: &mut TestAppContext) -> usize {
+    fn tracks_in_view(handle: &gpui::WindowHandle<Shell>, cx: &mut TestAppContext) -> usize {
         let view = cx.read(|app| handle.read(app).unwrap().view.clone());
         cx.update(|app| {
             view.update(app, |view, cx| {
@@ -307,7 +491,7 @@ mod tests {
     ) {
         let (_temp, app) = app_with_temp_dirs();
         let handle = cx.open_window(size(px(1280.0), px(800.0)), move |window, cx| {
-            PreviewHost::new(app, window, cx)
+            Shell::new(app, window, cx)
         });
 
         let view = cx.read(|app| handle.read(app).unwrap().view.clone());
@@ -346,7 +530,7 @@ mod tests {
     fn poll_stops_after_window_is_removed(cx: &mut TestAppContext) {
         let (_temp, app) = app_with_temp_dirs();
         let handle = cx.open_window(size(px(640.0), px(480.0)), move |window, cx| {
-            PreviewHost::new(app, window, cx)
+            Shell::new(app, window, cx)
         });
         let ticks = cx.read(|app| handle.read(app).unwrap().ticks.clone());
 
@@ -377,7 +561,7 @@ mod tests {
     fn idle_ticks_do_not_render_until_model_changes(cx: &mut TestAppContext) {
         let (_temp, app) = app_with_temp_dirs();
         let handle = cx.open_window(size(px(1280.0), px(800.0)), move |window, cx| {
-            PreviewHost::new(app, window, cx)
+            Shell::new(app, window, cx)
         });
         // 首次推一次，把构造期状态/降级提示全部落到视图，作为稳态基线。
         cx.update(|app| {
@@ -425,7 +609,7 @@ mod tests {
         // 先写一份有效设置，失败后旧文件仍可读。
         app.settings.save(&path).unwrap();
         let handle = cx.open_window(size(px(1280.0), px(800.0)), move |window, cx| {
-            PreviewHost::new(app, window, cx)
+            Shell::new(app, window, cx)
         });
         cx.run_until_parked();
         let view = cx.read(|app| handle.read(app).unwrap().view.clone());
@@ -459,11 +643,64 @@ mod tests {
         );
     }
 
-    fn host_state<R>(vx: &VisualTestContext, f: impl FnOnce(&PreviewHost) -> R) -> R {
+    fn host_state<R>(vx: &VisualTestContext, f: impl FnOnce(&Shell) -> R) -> R {
         let handle = vx.windows()[0]
-            .downcast::<PreviewHost>()
-            .expect("窗口根视图应为 PreviewHost");
+            .downcast::<Shell>()
+            .expect("窗口根视图应为 Shell");
         vx.cx.read(|app| f(handle.read(app).unwrap()))
+    }
+
+    #[gpui::test]
+    fn desktop_commands_reach_app_and_release_clears_handles(cx: &mut TestAppContext) {
+        let (_temp, app) = app_with_temp_dirs();
+        let handle = cx.open_window(size(px(1280.0), px(800.0)), move |window, cx| {
+            Shell::new(app, window, cx)
+        });
+        cx.run_until_parked();
+
+        // 注入受控 channel，避免单元测试触碰真实 D-Bus/桌面托盘。
+        let (tray_tx, tray_rx) = std::sync::mpsc::channel();
+        let (media_tx, media_rx) = std::sync::mpsc::channel();
+        cx.update(|app| {
+            handle
+                .update(app, |host, _, _| {
+                    host.app.tray_rx = Some(tray_rx);
+                    host.app.media_rx = Some(media_rx);
+                })
+                .unwrap();
+        });
+        tray_tx.send(crate::tray::TrayCommand::TogglePlay).unwrap();
+        media_tx.send(souvlaki::MediaControlEvent::Toggle).unwrap();
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+
+        let status = cx.read(|app| handle.read(app).unwrap().app.status.clone());
+        assert_eq!(
+            status.as_deref(),
+            Some("媒体库为空"),
+            "托盘/媒体键应驱动播放"
+        );
+
+        cx.update(|app| {
+            handle
+                .update(app, |host, _, _| {
+                    host.app.tray_last_state = Some(crate::tray::TrayState::default());
+                    host.release_desktop();
+                })
+                .unwrap();
+        });
+        let (has_tray, has_media, tray_state) = cx.read(|app| {
+            let host = handle.read(app).unwrap();
+            (
+                host.app.tray_rx.is_some(),
+                host.app.media_rx.is_some(),
+                host.app.tray_last_state.clone(),
+            )
+        });
+        assert!(
+            !has_tray && !has_media && tray_state.is_none(),
+            "释放后不能残留句柄"
+        );
     }
 
     #[gpui::test]
@@ -492,7 +729,7 @@ mod tests {
         let mut app = App::new(&dirs).unwrap();
         app.sync_model();
         let handle = cx.open_window(size(px(1280.0), px(800.0)), move |window, cx| {
-            PreviewHost::new(app, window, cx)
+            Shell::new(app, window, cx)
         });
         cx.run_until_parked();
         let host_entity = cx.update(|app| handle.root(app).unwrap());

@@ -6,7 +6,6 @@ license.workspace = true
 publish = false
 
 [dependencies]
-egui = { version = "0.37.0", features = ["default_fonts"] }
 fb-core = { path = "../fb-core", version = "0.1.0" }
 gpui = { workspace = true }
 serde = { workspace = true }

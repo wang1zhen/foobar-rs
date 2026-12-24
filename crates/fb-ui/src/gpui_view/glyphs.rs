@@ -1,7 +1,6 @@
 //! GPUI 视图里的矢量图标。
 //!
-//! 形状与 `crate::icons`（egui 画笔版）保持同一语言：线面都按控件的方形区域
-//! 比例绘制，不依赖字体或 emoji。第一批只画工作区实际用到的图标。
+//! 线面都按控件的方形区域比例绘制，不依赖字体或 emoji。
 
 use gpui::{Bounds, PathBuilder, Pixels, Point, Window, canvas, point, prelude::*, px};
 
@@ -21,6 +20,9 @@ pub(crate) enum Glyph {
     Local,
     Playlist,
     Remote,
+    Shuffle,
+    Repeat,
+    RepeatOne,
 }
 
 /// 一个按 `size` 缩放的图标元素。
@@ -133,6 +135,27 @@ fn paint(glyph: Glyph, bounds: Bounds<Pixels>, color: gpui::Hsla, window: &mut W
             {
                 let y0 = 0.3 + index as f32 * 0.18;
                 quad(window, left, y0, right, y0 + 0.06, 1.0);
+            }
+        }
+        Glyph::Shuffle => {
+            stroke_line(window, p(0.16, 0.3), p(0.34, 0.3), color, 1.6);
+            stroke_line(window, p(0.34, 0.3), p(0.62, 0.7), color, 1.6);
+            stroke_line(window, p(0.62, 0.7), p(0.72, 0.7), color, 1.6);
+            stroke_line(window, p(0.16, 0.7), p(0.34, 0.7), color, 1.6);
+            stroke_line(window, p(0.34, 0.7), p(0.62, 0.3), color, 1.6);
+            stroke_line(window, p(0.62, 0.3), p(0.72, 0.3), color, 1.6);
+            fill_triangle(window, p(0.7, 0.18), p(0.7, 0.42), p(0.88, 0.3), color);
+            fill_triangle(window, p(0.7, 0.58), p(0.7, 0.82), p(0.88, 0.7), color);
+        }
+        Glyph::Repeat | Glyph::RepeatOne => {
+            stroke_line(window, p(0.2, 0.5), p(0.2, 0.3), color, 1.6);
+            stroke_line(window, p(0.2, 0.3), p(0.66, 0.3), color, 1.6);
+            fill_triangle(window, p(0.64, 0.18), p(0.64, 0.42), p(0.82, 0.3), color);
+            stroke_line(window, p(0.8, 0.5), p(0.8, 0.7), color, 1.6);
+            stroke_line(window, p(0.8, 0.7), p(0.34, 0.7), color, 1.6);
+            fill_triangle(window, p(0.36, 0.58), p(0.36, 0.82), p(0.18, 0.7), color);
+            if glyph == Glyph::RepeatOne {
+                quad(window, 0.46, 0.4, 0.54, 0.6, 0.0);
             }
         }
         Glyph::Remote => {

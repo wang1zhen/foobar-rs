@@ -26,6 +26,8 @@ use super::{GpuiView, ViewKind, divider, grouped, section_label};
 const MENU_WIDTH: f32 = 224.0;
 const MENU_ITEM_HEIGHT: f32 = 32.0;
 const MENU_HEADER_HEIGHT: f32 = 28.0;
+/// 标题 + 分隔线 + 固定在底部的“编辑标签…”。
+const MENU_FIXED_HEIGHT: f32 = MENU_HEADER_HEIGHT + 9.0 + MENU_ITEM_HEIGHT;
 
 /// 动态行/按钮的焦点槽位；与模型 id 一起作为键。
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -36,6 +38,7 @@ enum Slot {
     Auto,
     AutoDelete,
     Menu,
+    MenuEdit,
 }
 
 pub(crate) struct PlaylistsState {
@@ -46,6 +49,8 @@ pub(crate) struct PlaylistsState {
     focuses: HashMap<(Slot, i64), FocusHandle>,
     /// 曲目行按稳定 track.id 缓存，列表重排/重扫后不会把焦点交给占位的新曲目。
     track_focus: HashMap<String, FocusHandle>,
+    /// 专辑卡同理，按 album.key 缓存。
+    album_focus: HashMap<String, FocusHandle>,
     /// 仅记录实际渲染过的曲目行（虚拟列表下数量有限），用于 Shift+F10 的锚点。
     pub(crate) track_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     /// 静态列表变化时被移除的句柄；下一帧若仍持有焦点则回根。
@@ -128,6 +133,7 @@ impl PlaylistsState {
             menu: None,
             focuses: HashMap::new(),
             track_focus: HashMap::new(),
+            album_focus: HashMap::new(),
             track_bounds: Rc::new(RefCell::new(HashMap::new())),
             removed_track_focus: Vec::new(),
             menu_scroll: ScrollHandle::new(),
@@ -171,6 +177,18 @@ impl PlaylistsState {
         self.menu.is_some()
     }
 
+    pub(crate) fn set_restore_focus(&mut self, handle: FocusHandle) {
+        self.restore_focus = Some(handle);
+    }
+
+    /// 曲目行/专辑卡持有焦点时，无修饰 Space/Enter 归它们自己激活。
+    pub(crate) fn row_focused(&self, window: &Window) -> bool {
+        self.track_focus
+            .values()
+            .chain(self.album_focus.values())
+            .any(|handle| handle.is_focused(window))
+    }
+
     pub(crate) fn take_restore_focus(&mut self) -> Option<FocusHandle> {
         self.restore_focus.take()
     }
@@ -203,6 +221,13 @@ impl PlaylistsState {
             .clone()
     }
 
+    pub(crate) fn album_focus_for(&mut self, key: &str, cx: &mut Context<GpuiView>) -> FocusHandle {
+        self.album_focus
+            .entry(key.to_owned())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
+    }
+
     /// 记录可见曲目行的边界，供 Shift+F10 的菜单锚点使用。
     pub(crate) fn record_track_bounds(
         &self,
@@ -227,6 +252,14 @@ impl PlaylistsState {
         let alive: HashSet<&str> = model.tracks.iter().map(|track| track.id.as_str()).collect();
         self.track_focus.retain(|id, handle| {
             let keep = alive.contains(id.as_str());
+            if !keep {
+                self.removed_track_focus.push(handle.clone());
+            }
+            keep
+        });
+        let albums: HashSet<&str> = model.albums.iter().map(|a| a.key.as_str()).collect();
+        self.album_focus.retain(|key, handle| {
+            let keep = albums.contains(key.as_str());
             if !keep {
                 self.removed_track_focus.push(handle.clone());
             }
@@ -929,17 +962,17 @@ impl GpuiView {
         let Some(current) = self.playlists.menu.as_ref().map(|menu| menu.highlighted) else {
             return;
         };
-        let len = self.model.playlists.len();
-        if len == 0 {
-            return;
-        }
+        // 最后一格固定是“编辑标签…”。
+        let len = self.model.playlists.len() + 1;
         let next = if backward {
             (current + len - 1) % len
         } else {
             (current + 1) % len
         };
-        let id = self.model.playlists[next].id;
-        let handle = self.playlists.focus_for(Slot::Menu, id, cx);
+        let handle = match self.model.playlists.get(next).map(|item| item.id) {
+            Some(id) => self.playlists.focus_for(Slot::Menu, id, cx),
+            None => self.playlists.focus_for(Slot::MenuEdit, 0, cx),
+        };
         window.focus(&handle, cx);
         if let Some(menu) = self.playlists.menu.as_mut() {
             menu.highlighted = next;
@@ -964,6 +997,12 @@ impl GpuiView {
         self.close_track_menu(window, cx);
     }
 
+    /// 先关菜单（焦点还给曲目行），再开模态，这样关闭模态也回到同一行。
+    fn edit_menu_track(&mut self, track: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_track_menu(window, cx);
+        self.open_tag_edit(track, window, cx);
+    }
+
     /// 曲目右键菜单：独占前台交互树（背景不挂载），面板高度按视口收敛，行可滚动。
     pub(crate) fn render_track_menu(
         &mut self,
@@ -984,15 +1023,16 @@ impl GpuiView {
         };
         let playlists: Vec<PlaylistItem> = self.model.playlists.clone();
         if let Some(menu) = self.playlists.menu.as_mut()
-            && menu.highlighted >= playlists.len()
+            && menu.highlighted > playlists.len()
         {
             menu.highlighted = 0;
         }
         if menu.focus_pending {
-            if let Some(id) = playlists.first().map(|playlist| playlist.id) {
-                let handle = self.playlists.focus_for(Slot::Menu, id, cx);
-                window.focus(&handle, cx);
-            }
+            let handle = match playlists.first() {
+                Some(playlist) => self.playlists.focus_for(Slot::Menu, playlist.id, cx),
+                None => self.playlists.focus_for(Slot::MenuEdit, 0, cx),
+            };
+            window.focus(&handle, cx);
             if let Some(menu) = self.playlists.menu.as_mut() {
                 menu.focus_pending = false;
             }
@@ -1000,9 +1040,9 @@ impl GpuiView {
 
         let viewport = window.viewport_size();
         let content_height =
-            MENU_HEADER_HEIGHT + playlists.len().max(1) as f32 * MENU_ITEM_HEIGHT + 2.0 * SPACE_XS;
+            MENU_FIXED_HEIGHT + playlists.len().max(1) as f32 * MENU_ITEM_HEIGHT + 2.0 * SPACE_XS;
         let max_height = (viewport.height.as_f32() - 16.0)
-            .max(MENU_HEADER_HEIGHT + MENU_ITEM_HEIGHT + 2.0 * SPACE_XS);
+            .max(MENU_FIXED_HEIGHT + MENU_ITEM_HEIGHT + 2.0 * SPACE_XS);
         let panel_height = content_height.min(max_height);
         let x = menu
             .position
@@ -1076,11 +1116,42 @@ impl GpuiView {
             }
         }
 
+        let edit_focus = self.playlists.focus_for(Slot::MenuEdit, 0, cx);
+        let (click_track, key_track) = (menu.track.clone(), menu.track.clone());
+        let edit_item = div()
+            .id("track-menu-edit")
+            .debug_selector(|| "track-menu-edit".into())
+            .track_focus(&edit_focus)
+            .role(Role::MenuItem)
+            .aria_label("编辑标签")
+            .h(px(MENU_ITEM_HEIGHT))
+            .w_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .px(px(SPACE_S))
+            .rounded(px(SPACE_XS))
+            .cursor_pointer()
+            .text_size(px(BODY_SIZE))
+            .hover(|style| style.bg(color(p.surface_container_highest)))
+            .focus_visible(|style| style.border_2().border_color(color(p.primary)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.edit_menu_track(&click_track, window, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "enter" || event.keystroke.key == "space" {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.edit_menu_track(&key_track, window, cx);
+                }
+            }))
+            .child("编辑标签…");
+
         let panel = div()
             .id("track-menu")
             .debug_selector(|| "track-menu".into())
             .role(Role::Menu)
-            .aria_label("添加到播放列表")
+            .aria_label("曲目操作")
             .absolute()
             .left(x)
             .top(y)
@@ -1107,7 +1178,15 @@ impl GpuiView {
                     .text_color(color(p.on_surface_variant))
                     .child("添加到播放列表"),
             )
-            .child(rows);
+            .child(rows)
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(1.))
+                    .my(px(SPACE_XS))
+                    .bg(color(p.outline_variant)),
+            )
+            .child(edit_item);
 
         div()
             .id("track-menu-overlay")
@@ -1128,7 +1207,7 @@ impl GpuiView {
     }
 }
 
-fn field_label(text: &'static str, p: &Palette) -> Div {
+pub(super) fn field_label(text: &'static str, p: &Palette) -> Div {
     div()
         .text_size(px(CAPTION_SIZE))
         .text_color(color(p.on_surface_variant))
@@ -1137,7 +1216,7 @@ fn field_label(text: &'static str, p: &Palette) -> Div {
 
 /// 列表/对话框的主按钮（Tonal）。
 #[allow(clippy::too_many_arguments)]
-fn action_button(
+pub(super) fn action_button(
     id: &'static str,
     label: &'static str,
     enabled: bool,

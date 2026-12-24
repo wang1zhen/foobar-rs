@@ -9,13 +9,16 @@ apps_dir="$prefix/share/applications"
 icon_dir="$prefix/share/icons/hicolor/scalable/apps"
 png_icon_dir="$prefix/share/icons/hicolor/256x256/apps"
 metainfo_dir="$prefix/share/metainfo"
+doc_dir="$prefix/share/doc/foobar-rs"
 
-mkdir -p "$bin_dir" "$apps_dir" "$icon_dir" "$png_icon_dir" "$metainfo_dir"
+mkdir -p "$bin_dir" "$apps_dir" "$icon_dir" "$png_icon_dir" "$metainfo_dir" "$doc_dir/assets/fonts"
 install -m755 "$here/fb-app" "$bin_dir/fb-app"
 install -m644 "$here/assets/icons/io.github.wang1zhen.foobar-rs.svg" "$icon_dir/io.github.wang1zhen.foobar-rs.svg"
 install -m644 "$here/assets/icons/io.github.wang1zhen.foobar-rs.png" "$png_icon_dir/io.github.wang1zhen.foobar-rs.png"
 install -m644 "$here/assets/linux/io.github.wang1zhen.foobar-rs.appdata.xml" \
     "$metainfo_dir/io.github.wang1zhen.foobar-rs.appdata.xml"
+install -m644 "$here/LICENSE" "$here/THIRD_PARTY.md" "$doc_dir/"
+install -m644 "$here"/assets/fonts/OFL-*.txt "$doc_dir/assets/fonts/"
 # 菜单不依赖 PATH：Exec 写死为安装后的绝对路径。
 sed "s|^Exec=.*|Exec=$bin_dir/fb-app|" \
     "$here/io.github.wang1zhen.foobar-rs.desktop" > "$apps_dir/io.github.wang1zhen.foobar-rs.desktop"

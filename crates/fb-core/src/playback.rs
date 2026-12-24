@@ -1,9 +1,10 @@
 //! Playback queue and transport state.
 //!
-//! Shuffle is deliberately not modelled yet (M4). The queue only knows track
-//! order and repeat mode; the audio thread is driven by the state transitions
-//! exposed here.
+//! The queue knows track order, repeat mode and an optional shuffled play order;
+//! the audio thread is driven by the state transitions exposed here. Shuffle
+//! never reorders [`Queue::tracks`], so turning it off resumes list order.
 
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,11 @@ pub struct Queue {
     current: Option<usize>,
     #[serde(default)]
     repeat: RepeatMode,
+    #[serde(default)]
+    shuffle: bool,
+    /// Permutation of track indices; only meaningful while `shuffle` is on.
+    #[serde(skip)]
+    order: Vec<usize>,
 }
 
 impl Queue {
@@ -63,10 +69,79 @@ impl Queue {
         self.repeat = repeat;
     }
 
+    pub fn shuffle(&self) -> bool {
+        self.shuffle
+    }
+
+    /// Turning shuffle on keeps the current track and randomises what follows.
+    pub fn set_shuffle(&mut self, shuffle: bool) {
+        if self.shuffle != shuffle {
+            self.shuffle = shuffle;
+            self.reshuffle(self.current_index());
+        }
+    }
+
+    /// Up to `limit` tracks that play after the current one, in play order.
+    /// With shuffle the list ends with this pass, because wrapping reshuffles.
+    pub fn upcoming(&self, limit: usize) -> Vec<&Track> {
+        let len = self.tracks.len();
+        let Some(slot) = self.current_index().and_then(|index| self.slot_of(index)) else {
+            return Vec::new();
+        };
+        let wraps = self.repeat == RepeatMode::All && !self.shuffle;
+        let available = if wraps { len - 1 } else { len - 1 - slot };
+        (1..=available.min(limit))
+            .map(|offset| &self.tracks[self.track_at((slot + offset) % len)])
+            .collect()
+    }
+
+    /// Position of a track index in play order.
+    fn slot_of(&self, index: usize) -> Option<usize> {
+        if self.shuffle && self.order.len() == self.tracks.len() {
+            self.order.iter().position(|&item| item == index)
+        } else {
+            Some(index)
+        }
+    }
+
+    fn track_at(&self, slot: usize) -> usize {
+        if self.shuffle && self.order.len() == self.tracks.len() {
+            self.order[slot]
+        } else {
+            slot
+        }
+    }
+
+    /// Rebuilds the shuffled order, with `first` (if any) leading it.
+    fn reshuffle(&mut self, first: Option<usize>) {
+        self.order.clear();
+        if !self.shuffle {
+            return;
+        }
+        self.order.extend(0..self.tracks.len());
+        for upper in (1..self.order.len()).rev() {
+            // A fresh RandomState is randomly keyed: enough entropy for shuffling.
+            let random = RandomState::new().build_hasher().finish();
+            self.order
+                .swap(upper, (random % (upper as u64 + 1)) as usize);
+        }
+        if let Some(slot) = first.and_then(|index| self.slot_of(index)) {
+            self.order.swap(0, slot);
+        }
+    }
+
+    /// Deserialized queues carry no order; build it lazily.
+    fn ensure_order(&mut self) {
+        if self.shuffle && self.order.len() != self.tracks.len() {
+            self.reshuffle(self.current_index());
+        }
+    }
+
     /// Replaces the list and selects the first track, if any.
     pub fn set_tracks(&mut self, tracks: Vec<Track>) {
         self.current = (!tracks.is_empty()).then_some(0);
         self.tracks = tracks;
+        self.reshuffle(self.current);
     }
 
     pub fn current_index(&self) -> Option<usize> {
@@ -81,6 +156,10 @@ impl Queue {
     pub fn select(&mut self, index: usize) -> Option<&Track> {
         if index >= self.tracks.len() {
             return None;
+        }
+        // Picking a track starts a new shuffled pass from it.
+        if self.shuffle && self.current != Some(index) {
+            self.reshuffle(Some(index));
         }
         self.current = Some(index);
         self.current_track()
@@ -106,12 +185,14 @@ impl Queue {
             return None;
         }
 
-        self.current = match self.current_index() {
-            Some(0) if self.repeat == RepeatMode::All => Some(self.tracks.len() - 1),
-            Some(0) => Some(0),
-            Some(index) => Some(index - 1),
-            None => Some(0),
+        self.ensure_order();
+        let slot = self.current_index().and_then(|index| self.slot_of(index));
+        let slot = match slot {
+            Some(0) if self.repeat == RepeatMode::All => self.tracks.len() - 1,
+            Some(0) | None => 0,
+            Some(slot) => slot - 1,
         };
+        self.current = Some(self.track_at(slot));
         self.current_track()
     }
 
@@ -140,10 +221,17 @@ impl Queue {
             return self.current;
         }
 
-        self.current = if index + 1 < self.tracks.len() {
-            Some(index + 1)
+        self.ensure_order();
+        let slot = self.slot_of(index).unwrap_or(index);
+        self.current = if slot + 1 < self.tracks.len() {
+            Some(self.track_at(slot + 1))
         } else if self.repeat == RepeatMode::All {
-            Some(0)
+            self.reshuffle(None);
+            // A new pass must not start with the track that just ended.
+            if self.shuffle && self.order.len() > 1 && self.order[0] == index {
+                self.order.swap(0, 1);
+            }
+            Some(self.track_at(0))
         } else {
             return None;
         };
@@ -208,6 +296,10 @@ impl PlaybackState {
 
     pub fn set_repeat(&mut self, repeat: RepeatMode) {
         self.queue.set_repeat(repeat);
+    }
+
+    pub fn set_shuffle(&mut self, shuffle: bool) {
+        self.queue.set_shuffle(shuffle);
     }
 
     /// Selects a track without changing the transport status.
@@ -360,6 +452,86 @@ mod tests {
 
     fn ids(queue: &Queue) -> Option<&str> {
         queue.current_track().map(|track| track.id.as_str())
+    }
+
+    #[test]
+    fn shuffle_plays_every_track_once_and_previous_retraces() {
+        let mut queue = queue(20);
+        queue.select(7);
+        queue.set_shuffle(true);
+        assert_eq!(ids(&queue), Some("7"), "turning shuffle on keeps the track");
+
+        let upcoming: Vec<String> = queue
+            .upcoming(100)
+            .iter()
+            .map(|track| track.id.as_str().to_owned())
+            .collect();
+        let mut played = vec!["7".to_owned()];
+        while let Some(track) = queue.next(true) {
+            played.push(track.id.as_str().to_owned());
+        }
+        assert_eq!(played[1..], upcoming[..], "upcoming matches play order");
+        let mut sorted: Vec<usize> = played.iter().map(|id| id.parse().unwrap()).collect();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..20).collect::<Vec<_>>());
+
+        assert_eq!(
+            queue.previous().map(|track| track.id.as_str().to_owned()),
+            Some(played[18].clone())
+        );
+        assert_eq!(
+            queue.tracks()[3].id.as_str(),
+            "3",
+            "list order is untouched"
+        );
+        queue.set_shuffle(false);
+        queue.select(3);
+        assert_eq!(queue.next(false).unwrap().id.as_str(), "4");
+    }
+
+    #[test]
+    fn shuffle_repeat_all_never_repeats_across_the_wrap() {
+        for _ in 0..50 {
+            let mut queue = queue(3);
+            queue.set_shuffle(true);
+            queue.set_repeat(RepeatMode::All);
+            let mut last = ids(&queue).unwrap().to_owned();
+            for _ in 0..9 {
+                let next = queue.next(true).unwrap().id.as_str().to_owned();
+                assert_ne!(next, last);
+                last = next;
+            }
+        }
+    }
+
+    #[test]
+    fn upcoming_respects_repeat_and_empty_queue() {
+        let mut queue = queue(3);
+        queue.select(1);
+        let names = |queue: &Queue| -> Vec<String> {
+            queue
+                .upcoming(5)
+                .iter()
+                .map(|track| track.id.as_str().to_owned())
+                .collect()
+        };
+        assert_eq!(names(&queue), ["2"]);
+        queue.set_repeat(RepeatMode::All);
+        assert_eq!(names(&queue), ["2", "0"]);
+        assert!(Queue::new().upcoming(5).is_empty());
+    }
+
+    #[test]
+    fn deserialized_shuffle_queue_rebuilds_its_order() {
+        let mut queue = queue(4);
+        queue.set_shuffle(true);
+        let json = serde_json::to_string(&queue).unwrap();
+        let mut restored: Queue = serde_json::from_str(&json).unwrap();
+        let mut count = 1;
+        while restored.next(true).is_some() {
+            count += 1;
+        }
+        assert_eq!(count, 4);
     }
 
     #[test]

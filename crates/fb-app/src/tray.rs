@@ -1,11 +1,9 @@
-//! Linux/KDE 系统托盘（StatusNotifierItem）。
+//! 系统托盘：Linux 用 StatusNotifierItem（ksni），Windows/macOS 用 tray-icon。
 //!
-//! 托盘线程只通过 channel 发命令，不直接操作界面或播放。非 Linux 平台使用
-//! 空实现，不引入 ksni。
+//! 托盘只通过 channel 发命令，不直接操作界面或播放。
 
 use fb_core::{PlaybackSnapshot, PlaybackStatus};
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayCommand {
     TogglePlay,
@@ -38,7 +36,6 @@ pub fn tray_state_from_playback(snapshot: &PlaybackSnapshot) -> TrayState {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn playback_menu_label(playing: bool) -> &'static str {
     if playing { "暂停" } else { "播放" }
 }
@@ -53,12 +50,12 @@ mod platform {
     };
     use std::sync::mpsc::Sender;
 
-    pub const SUPPORTED: bool = true;
     pub type TrayHandle = Handle<FoobarTray>;
 
     pub struct FoobarTray {
         sender: Sender<TrayCommand>,
         state: TrayState,
+        icon: ksni::Icon,
     }
 
     impl Tray for FoobarTray {
@@ -75,8 +72,13 @@ mod platform {
         }
 
         fn icon_name(&self) -> String {
-            // 安装脚本可提供主题图标；缺少时桌面可能回退到通用音频图标。
-            "foobar-rs".into()
+            // 与安装脚本、安装包放进图标主题的文件名一致。
+            "io.github.wang1zhen.foobar-rs".into()
+        }
+
+        /// 没有安装到图标主题时（如直接运行构建产物）的后备图。
+        fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+            vec![self.icon.clone()]
         }
 
         fn activate(&mut self, _x: i32, _y: i32) {
@@ -144,10 +146,14 @@ mod platform {
         }
     }
 
-    pub fn spawn(sender: Sender<TrayCommand>) -> Result<TrayHandle, String> {
+    pub fn spawn(
+        sender: Sender<TrayCommand>,
+        icon: image::RgbaImage,
+    ) -> Result<TrayHandle, String> {
         FoobarTray {
             sender,
             state: TrayState::default(),
+            icon: argb_icon(&icon),
         }
         .spawn()
         .map_err(|err| err.to_string())
@@ -156,25 +162,119 @@ mod platform {
     pub fn update(handle: &TrayHandle, state: TrayState) {
         let _ = handle.update(|tray| tray.state = state);
     }
+
+    /// StatusNotifierItem 要求网络字节序的 ARGB32。
+    fn argb_icon(icon: &image::RgbaImage) -> ksni::Icon {
+        ksni::Icon {
+            width: icon.width() as i32,
+            height: icon.height() as i32,
+            data: icon
+                .pixels()
+                .flat_map(|pixel| {
+                    let [r, g, b, a] = pixel.0;
+                    [a, r, g, b]
+                })
+                .collect(),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn icon_pixels_are_argb() {
+            let icon = image::RgbaImage::from_pixel(2, 1, image::Rgba([1, 2, 3, 4]));
+            let icon = super::argb_icon(&icon);
+            assert_eq!((icon.width, icon.height), (2, 1));
+            assert_eq!(icon.data, [4, 1, 2, 3, 4, 1, 2, 3]);
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
 mod platform {
-    use super::{TrayCommand, TrayState};
-    use std::sync::mpsc::Sender;
+    use super::{TrayCommand, TrayState, playback_menu_label};
+    use std::sync::{Arc, mpsc::Sender};
+    use tray_icon::{
+        Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+        menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
+    };
 
-    pub const SUPPORTED: bool = false;
-
-    pub struct TrayHandle;
-
-    pub fn spawn(_sender: Sender<TrayCommand>) -> Result<TrayHandle, String> {
-        Err("当前平台没有托盘实现".into())
+    /// 句柄不能跨线程，留在创建它的主线程上；drop 时图标消失。
+    pub struct TrayHandle {
+        icon: TrayIcon,
+        play: MenuItem,
     }
 
-    pub fn update(_handle: &TrayHandle, _state: TrayState) {}
+    pub fn spawn(
+        sender: Sender<TrayCommand>,
+        icon: image::RgbaImage,
+    ) -> Result<TrayHandle, String> {
+        let (width, height) = icon.dimensions();
+        let icon =
+            Icon::from_rgba(icon.into_raw(), width, height).map_err(|err| err.to_string())?;
+
+        let play = MenuItem::new(playback_menu_label(false), true, None);
+        let menu = Menu::new();
+        menu.append(&play).map_err(|err| err.to_string())?;
+        let mut commands = vec![(play.id().clone(), TrayCommand::TogglePlay)];
+        for (label, command) in [
+            ("下一首", TrayCommand::Next),
+            ("上一首", TrayCommand::Previous),
+            ("停止", TrayCommand::Stop),
+            ("显示窗口", TrayCommand::Show),
+            ("退出", TrayCommand::Quit),
+        ] {
+            if command == TrayCommand::Show {
+                menu.append(&PredefinedMenuItem::separator())
+                    .map_err(|err| err.to_string())?;
+            }
+            let item = MenuItem::new(label, true, None);
+            menu.append(&item).map_err(|err| err.to_string())?;
+            commands.push((item.id().clone(), command));
+        }
+
+        let menu_sender = sender.clone();
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+            if let Some((_, command)) = commands.iter().find(|(id, _)| *id == event.id) {
+                let _ = menu_sender.send(*command);
+            }
+        })));
+        // macOS 左键按惯例打开菜单；Windows 左键显示窗口，右键打开菜单。
+        let click_shows_window = cfg!(target_os = "windows");
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+                && click_shows_window
+            {
+                let _ = sender.send(TrayCommand::Show);
+            }
+        }));
+
+        let icon = TrayIconBuilder::new()
+            .with_icon(icon)
+            .with_tooltip("foobar-rs")
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(!click_shows_window)
+            .build()
+            .map_err(|err| err.to_string())?;
+        Ok(TrayHandle { icon, play })
+    }
+
+    pub fn update(handle: &TrayHandle, state: TrayState) {
+        handle.play.set_text(playback_menu_label(state.playing));
+        let tooltip = if state.artist.is_empty() {
+            state.title
+        } else {
+            format!("{} - {}", state.title, state.artist)
+        };
+        let _ = handle.icon.set_tooltip(Some(tooltip));
+    }
 }
 
-pub use platform::{SUPPORTED, TrayHandle, spawn, update};
+pub use platform::{TrayHandle, spawn, update};
 
 #[cfg(test)]
 mod tests {

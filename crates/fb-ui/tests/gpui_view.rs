@@ -2,15 +2,20 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use fb_ui::gpui_view::{GpuiView, PreferencesChanged, ViewAction};
-use fb_ui::model::{AlbumItem, LibraryFolder, PlaybackStatus, TrackItem, UiAction, UiModel};
+use fb_ui::model::{
+    AlbumItem, CoverImage, LibraryFolder, PlaybackStatus, PluginCommandItem, PluginImporterItem,
+    PluginItem, PluginPanelItem, PluginSourceItem, PluginSourceResultItem, PluginSourceTrackItem,
+    RemoteAlbumItem, RemoteTrackItem, RemoteView, TagEditItem, TrackItem, UiAction, UiModel,
+};
 use fb_ui::prefs::{LayoutPreset, UiPreferences};
 use fb_ui::{Command, KeyCombo};
 use gpui::{
-    AppContext as _, Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton,
-    PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, Subscription, TestAppContext,
-    TouchPhase, VisualTestContext, point, px, size,
+    AppContext as _, ClipboardItem, Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
+    MouseButton, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, Subscription,
+    TestAppContext, TouchPhase, VisualTestContext, point, px, size,
 };
 
 struct Recorder {
@@ -1866,13 +1871,13 @@ fn settings_keyboard_focus_scrolls_controls_into_view(cx: &mut TestAppContext) {
     let (_recorder, _actions, _prefs) = observe(&view, cx);
     open_settings_panel(cx);
 
-    // 正向：42 次 Tab 到自定义格式输入，再多 2 次到第一条快捷键输入。
-    for _ in 0..42 {
+    // 正向：43 次 Tab 到自定义格式输入，再多 3 次到第一条快捷键输入。
+    for _ in 0..43 {
         cx.simulate_keystrokes("tab");
         refresh(cx);
     }
     assert_inside_viewport(cx, "settings-custom-format", "自定义格式输入");
-    for _ in 0..2 {
+    for _ in 0..3 {
         cx.simulate_keystrokes("tab");
         refresh(cx);
     }
@@ -1895,7 +1900,7 @@ fn settings_keyboard_focus_scrolls_controls_into_view(cx: &mut TestAppContext) {
         "settings-shortcut-apply-layout_edit",
         "最后一条快捷键应用按钮",
     );
-    for _ in 0..12 {
+    for _ in 0..13 {
         cx.simulate_keystrokes("shift-tab");
         refresh(cx);
     }
@@ -2417,9 +2422,11 @@ fn track_menu_is_modal_and_wraps_keyboard_focus(cx: &mut TestAppContext) {
     let (_recorder, actions, _submitted) = observe(&view, cx);
     click(cx, "nav-tracks");
 
-    // 首项保持焦点：Shift+Tab 回绕到最后一项。
+    // 首项保持焦点：Shift+Tab 先回绕到底部的“编辑标签”，再到最后一个列表。
     actions.borrow_mut().clear();
     right_click(cx, "track-1");
+    cx.simulate_keystrokes("shift-tab");
+    refresh(cx);
     cx.simulate_keystrokes("shift-tab");
     refresh(cx);
     cx.simulate_keystrokes("enter");
@@ -2440,10 +2447,10 @@ fn track_menu_is_modal_and_wraps_keyboard_focus(cx: &mut TestAppContext) {
     );
     assert!(cx.debug_bounds("track-menu").is_none());
 
-    // 正向 Tab 5 次回到首项。
+    // 正向 Tab 6 次（5 个列表 + 编辑标签）回到首项。
     actions.borrow_mut().clear();
     right_click(cx, "track-1");
-    for _ in 0..5 {
+    for _ in 0..6 {
         cx.simulate_keystrokes("tab");
         refresh(cx);
     }
@@ -3095,5 +3102,1041 @@ fn radio_long_mixed_names_keep_buttons_inside_sources_viewport(cx: &mut TestAppC
     assert_eq!(
         actions.borrow().as_slice(),
         &[UiAction::RemoveRadioStation(0)]
+    );
+}
+
+fn scroll_sources_to_remote(cx: &mut VisualTestContext) {
+    for _ in 0..4 {
+        let scroll = bounds(cx, "sources-scroll");
+        let Some(url) = cx.debug_bounds("remote-url") else {
+            return;
+        };
+        if url.top() >= scroll.top() && url.bottom() <= scroll.bottom() {
+            return;
+        }
+        let delta = scroll.top() + px(40.) - url.top();
+        cx.simulate_event(ScrollEvent {
+            position: scroll.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), delta)),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        refresh(cx);
+    }
+}
+
+fn remote_album(id: &str, name: &str) -> RemoteAlbumItem {
+    RemoteAlbumItem {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        artist: "艺术家".to_owned(),
+        year: Some(2024),
+        song_count: 2,
+        cover_art: None,
+    }
+}
+
+fn remote_track(id: &str, title: &str, no: u32) -> RemoteTrackItem {
+    RemoteTrackItem {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        artist: "艺术家".to_owned(),
+        album: "专辑".to_owned(),
+        duration_secs: 180,
+        track_no: no,
+        suffix: "flac".to_owned(),
+    }
+}
+
+#[gpui::test]
+fn remote_connect_submits_fake_credentials_verbatim(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, demo(), UiPreferences::default(), 1280.0, 1000.0);
+    let (_recorder, actions, _submitted) = observe(&view, cx);
+    click(cx, "nav-sources");
+    scroll_sources_to_remote(cx);
+
+    click(cx, "remote-url");
+    cx.simulate_input(" https://music.example.com/team/navidrome ");
+    click(cx, "remote-user");
+    cx.simulate_input(" alice ");
+    click(cx, "remote-password");
+    let fake_password = "  fake pass  ";
+    cx.simulate_input(fake_password);
+    click(cx, "remote-connect");
+
+    let recorded = actions.borrow();
+    assert!(recorded.len() == 1, "连接应只发一次");
+    match &recorded[0] {
+        UiAction::ConnectRemote {
+            url,
+            username,
+            password,
+            api_key,
+            remember,
+        } => {
+            assert!(!remember, "默认不保存凭据");
+            assert!(url == "https://music.example.com/team/navidrome");
+            assert!(username == "alice");
+            assert!(password == fake_password, "密码必须原样提交，不得 trim");
+            assert!(api_key.is_empty());
+        }
+        other => panic!(
+            "期望 ConnectRemote，得到 {}",
+            std::any::type_name_of_val(other)
+        ),
+    }
+    assert!(
+        !recorded
+            .iter()
+            .any(|action| matches!(action, UiAction::TogglePlay | UiAction::PlayTrack(_)))
+    );
+}
+
+#[gpui::test]
+fn remote_api_key_path_trims_key_and_keeps_password_empty(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, demo(), UiPreferences::default(), 1280.0, 1000.0);
+    let (_recorder, actions, _submitted) = observe(&view, cx);
+    click(cx, "nav-sources");
+    scroll_sources_to_remote(cx);
+
+    click(cx, "remote-url");
+    cx.simulate_input("https://music.example.com");
+    click(cx, "remote-api-key");
+    cx.simulate_input("  key-123  ");
+    click(cx, "remote-connect");
+
+    let recorded = actions.borrow();
+    assert!(recorded.len() == 1);
+    match &recorded[0] {
+        UiAction::ConnectRemote {
+            username,
+            password,
+            api_key,
+            ..
+        } => {
+            assert!(username.is_empty());
+            assert!(password.is_empty());
+            assert!(api_key == "key-123", "API Key 按旧逻辑 trim");
+        }
+        _ => panic!("期望 ConnectRemote"),
+    }
+}
+
+#[gpui::test]
+fn remote_url_paste_guard_rejects_sensitive_text_without_echo(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, demo(), UiPreferences::default(), 1280.0, 1000.0);
+    let (_recorder, actions, _submitted) = observe(&view, cx);
+    click(cx, "nav-sources");
+    scroll_sources_to_remote(cx);
+
+    click(cx, "remote-user");
+    cx.simulate_input("alice");
+    click(cx, "remote-password");
+    cx.simulate_input(" fake ");
+    click(cx, "remote-url");
+    cx.update(|_, app| {
+        app.write_to_clipboard(ClipboardItem::new_string(
+            "https://user:secret@music.example.com/navidrome?token=abc".to_owned(),
+        ))
+    });
+    cx.simulate_keystrokes("ctrl-v");
+    refresh(cx);
+    assert!(
+        cx.debug_bounds("remote-url-guard").is_some(),
+        "敏感粘贴应给固定提示"
+    );
+
+    actions.borrow_mut().clear();
+    click(cx, "remote-connect");
+    refresh(cx);
+    assert!(
+        actions.borrow().is_empty(),
+        "被拒的 URL 不应进入表单或发出连接"
+    );
+
+    // 正常部署子路径允许，并能原样进入连接动作。
+    click(cx, "remote-url");
+    cx.update(|_, app| {
+        app.write_to_clipboard(ClipboardItem::new_string(
+            "https://music.example.com/team/navidrome".to_owned(),
+        ))
+    });
+    cx.simulate_keystrokes("ctrl-v");
+    refresh(cx);
+    assert!(
+        cx.debug_bounds("remote-url-guard").is_none(),
+        "正常粘贴后提示应消失"
+    );
+    click(cx, "remote-connect");
+    let recorded = actions.borrow();
+    assert!(recorded.len() == 1);
+    match &recorded[0] {
+        UiAction::ConnectRemote { url, .. } => {
+            assert!(url == "https://music.example.com/team/navidrome")
+        }
+        _ => panic!("期望 ConnectRemote"),
+    }
+}
+
+#[gpui::test]
+fn remote_connected_flow_search_album_track_more_and_disconnect(cx: &mut TestAppContext) {
+    let mut model = demo();
+    model.remote = RemoteView {
+        connected: true,
+        server: Some("https://music.example.com".to_owned()),
+        albums: vec![remote_album("a1", "专辑一"), remote_album("a2", "专辑二")],
+        has_more: true,
+        ..RemoteView::default()
+    };
+    let (view, cx) = open(cx, model, UiPreferences::default(), 1280.0, 1000.0);
+    let (_recorder, actions, _submitted) = observe(&view, cx);
+    click(cx, "nav-sources");
+    scroll_sources_to_remote(cx);
+
+    assert!(cx.debug_bounds("remote-disconnect").is_some());
+    assert!(cx.debug_bounds("remote-search").is_some());
+    assert!(cx.debug_bounds("remote-album-a1").is_some());
+
+    // 宿主的错误走既有 remote.error 路径显示。
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.update_model(
+                |model| {
+                    model.remote.error = Some("认证失败".to_owned());
+                    true
+                },
+                cx,
+            );
+        });
+    });
+    refresh(cx);
+    assert!(cx.debug_bounds("remote-error").is_some());
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.update_model(
+                |model| {
+                    model.remote.error = None;
+                    true
+                },
+                cx,
+            );
+        });
+    });
+    refresh(cx);
+
+    actions.borrow_mut().clear();
+    click(cx, "remote-album-a1");
+    assert_eq!(
+        actions.borrow().as_slice(),
+        &[UiAction::OpenRemoteAlbum("a1".to_owned())]
+    );
+
+    // 宿主回填详情。
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.update_model(
+                |model| {
+                    model.remote.selected_album = Some("a1".to_owned());
+                    model.remote.tracks = vec![
+                        remote_track("t1", "第一首", 1),
+                        remote_track("t2", "第二首", 2),
+                    ];
+                    true
+                },
+                cx,
+            );
+        });
+    });
+    refresh(cx);
+    assert!(cx.debug_bounds("remote-back").is_some());
+    assert!(cx.debug_bounds("remote-track-t1").is_some());
+
+    actions.borrow_mut().clear();
+    click(cx, "remote-track-t1");
+    assert_eq!(
+        actions.borrow().as_slice(),
+        &[UiAction::PlayRemoteTrack("t1".to_owned())]
+    );
+
+    // 失效 ID 不错投：帧间移除后点击不发动作。
+    actions.borrow_mut().clear();
+    let row = bounds(cx, "remote-track-t2");
+    cx.simulate_mouse_down(row.center(), MouseButton::Left, Modifiers::default());
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.update_model(
+                |model| {
+                    model.remote.tracks.retain(|track| track.id != "t2");
+                    true
+                },
+                cx,
+            );
+        });
+    });
+    cx.simulate_mouse_up(row.center(), MouseButton::Left, Modifiers::default());
+    refresh(cx);
+    assert!(actions.borrow().is_empty(), "失效远程曲目不应发动作");
+
+    // 返回专辑列表（只改本地视图）。
+    actions.borrow_mut().clear();
+    click(cx, "remote-back");
+    assert!(cx.debug_bounds("remote-album-a1").is_some());
+    assert!(actions.borrow().is_empty());
+
+    // 搜索：Enter 与按钮各发一次，均 trim。
+    click(cx, "remote-search");
+    cx.simulate_input("  radio  ");
+    cx.simulate_keystrokes("enter");
+    refresh(cx);
+    assert_eq!(
+        actions.borrow().as_slice(),
+        &[UiAction::RemoteSearch("radio".to_owned())]
+    );
+    actions.borrow_mut().clear();
+    cx.simulate_keystrokes("tab");
+    refresh(cx);
+    press_key(cx, "space");
+    refresh(cx);
+    assert_eq!(
+        actions.borrow().as_slice(),
+        &[UiAction::RemoteSearch("radio".to_owned())],
+        "搜索按钮 Space 应只发一次"
+    );
+    assert!(
+        !actions
+            .borrow()
+            .iter()
+            .any(|action| matches!(action, UiAction::TogglePlay))
+    );
+
+    // 服务端回显 search（未在编辑时同步进字段）。
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.update_model(
+                |model| {
+                    model.remote.query = "echo".to_owned();
+                    true
+                },
+                cx,
+            );
+        });
+    });
+    refresh(cx);
+    click(cx, "remote-search");
+    cx.simulate_keystrokes("enter");
+    refresh(cx);
+    assert_eq!(
+        actions.borrow().last(),
+        Some(&UiAction::RemoteSearch("echo".to_owned()))
+    );
+
+    // 失效专辑 id 不错投：帧间移除后点击不发动作。
+    actions.borrow_mut().clear();
+    let album = bounds(cx, "remote-album-a2");
+    cx.simulate_mouse_down(album.center(), MouseButton::Left, Modifiers::default());
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.update_model(
+                |model| {
+                    model.remote.albums.retain(|album| album.id != "a2");
+                    true
+                },
+                cx,
+            );
+        });
+    });
+    cx.simulate_mouse_up(album.center(), MouseButton::Left, Modifiers::default());
+    refresh(cx);
+    assert!(actions.borrow().is_empty(), "失效远程专辑不应发动作");
+
+    // 加载更多与断开。
+    actions.borrow_mut().clear();
+    click(cx, "remote-more");
+    assert_eq!(
+        actions.borrow().as_slice(),
+        &[UiAction::LoadMoreRemoteAlbums]
+    );
+    actions.borrow_mut().clear();
+    click(cx, "remote-disconnect");
+    assert_eq!(actions.borrow().as_slice(), &[UiAction::DisconnectRemote]);
+}
+
+#[gpui::test]
+fn remote_form_operable_in_four_presets_at_min_window(cx: &mut TestAppContext) {
+    for preset in LayoutPreset::ALL {
+        let prefs = UiPreferences {
+            preset,
+            ..UiPreferences::default()
+        };
+        let (view, cx) = open(cx, demo(), prefs, 1040.0, 640.0);
+        let (_recorder, _actions, _submitted) = observe(&view, cx);
+        open_sources(cx, preset);
+        scroll_sources_to_remote(cx);
+
+        let scroll = bounds(cx, "sources-scroll");
+        for selector in [
+            "remote-url",
+            "remote-user",
+            "remote-password",
+            "remote-api-key",
+            "remote-connect",
+        ] {
+            let target = bounds(cx, selector);
+            assert!(
+                target.left() >= scroll.left()
+                    && target.right() <= scroll.right()
+                    && target.top() >= scroll.top()
+                    && target.bottom() <= scroll.bottom(),
+                "{preset:?} 下 {selector} 应可操作：scroll={scroll:?} target={target:?}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn remote_buttons_and_inputs_obey_space_guard(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, demo(), UiPreferences::default(), 1280.0, 1000.0);
+    let (_recorder, actions, _submitted) = observe(&view, cx);
+    click(cx, "nav-sources");
+    scroll_sources_to_remote(cx);
+
+    // 输入焦点下空格只编辑，不触发全局播放。
+    click(cx, "remote-url");
+    actions.borrow_mut().clear();
+    press_key(cx, "space");
+    refresh(cx);
+    assert!(
+        actions.borrow().is_empty(),
+        "服务器地址输入时空格不应触发全局播放"
+    );
+
+    // 连接按钮：完整 Space keydown+up 只发一次 ConnectRemote。
+    click(cx, "remote-url");
+    cx.simulate_input("https://music.example.com");
+    click(cx, "remote-user");
+    cx.simulate_input("alice");
+    click(cx, "remote-password");
+    cx.simulate_input(" fake ");
+    click(cx, "remote-api-key");
+    // API Key → 记住凭据 → 连接。
+    for _ in 0..2 {
+        cx.simulate_keystrokes("tab");
+        refresh(cx);
+    }
+    actions.borrow_mut().clear();
+    press_key(cx, "space");
+    refresh(cx);
+    let recorded = actions.borrow();
+    assert!(recorded.len() == 1, "Space 应只发一次连接");
+    assert!(matches!(recorded[0], UiAction::ConnectRemote { .. }));
+    assert!(
+        !recorded
+            .iter()
+            .any(|action| matches!(action, UiAction::TogglePlay))
+    );
+}
+
+#[gpui::test]
+fn remote_segmented_url_paste_is_rejected_before_display(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, demo(), UiPreferences::default(), 1280.0, 1000.0);
+    let (_recorder, actions, _submitted) = observe(&view, cx);
+    click(cx, "nav-sources");
+    scroll_sources_to_remote(cx);
+
+    // 已有合法 scheme，再分段粘贴 userinfo 片段。
+    click(cx, "remote-url");
+    cx.simulate_input("https://");
+    cx.update(|_, app| {
+        app.write_to_clipboard(ClipboardItem::new_string("u:dummy@host".to_owned()))
+    });
+    cx.simulate_keystrokes("ctrl-v");
+    refresh(cx);
+    assert!(
+        cx.debug_bounds("remote-url-guard").is_some(),
+        "分段粘贴 userinfo 应被拒绝并提示"
+    );
+
+    // 填齐认证后连接：URL 仍只有 scheme，片段没有进入表单。
+    click(cx, "remote-user");
+    cx.simulate_input("alice");
+    click(cx, "remote-password");
+    cx.simulate_input("fake");
+    click(cx, "remote-connect");
+    let recorded = actions.borrow();
+    assert!(recorded.len() == 1);
+    match &recorded[0] {
+        UiAction::ConnectRemote { url, .. } => {
+            assert!(url == "https://", "被拒的分段内容不得进入连接动作")
+        }
+        _ => panic!("期望 ConnectRemote"),
+    }
+}
+
+#[gpui::test]
+fn remote_secret_control_paste_keeps_previous_password(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, demo(), UiPreferences::default(), 1280.0, 1000.0);
+    let (_recorder, actions, _submitted) = observe(&view, cx);
+    click(cx, "nav-sources");
+    scroll_sources_to_remote(cx);
+
+    click(cx, "remote-url");
+    cx.simulate_input("https://music.example.com");
+    click(cx, "remote-user");
+    cx.simulate_input("alice");
+    click(cx, "remote-password");
+    cx.simulate_input("abc");
+
+    // 密码里粘贴换行：整次拒绝，保留原密码与固定提示。
+    cx.update(|_, app| app.write_to_clipboard(ClipboardItem::new_string("x\ny".to_owned())));
+    click(cx, "remote-password");
+    cx.simulate_keystrokes("ctrl-v");
+    refresh(cx);
+    assert!(
+        cx.debug_bounds("remote-secret-hint").is_some(),
+        "密码含控制字符应给固定提示"
+    );
+
+    actions.borrow_mut().clear();
+    click(cx, "remote-connect");
+    let recorded = actions.borrow();
+    assert!(recorded.len() == 1);
+    match &recorded[0] {
+        UiAction::ConnectRemote { password, .. } => {
+            assert!(password == "abc", "被拒的控制字符不得改写密码")
+        }
+        _ => panic!("期望 ConnectRemote"),
+    }
+}
+
+#[gpui::test]
+fn album_cover_prepares_bgra_and_follows_hash_change_and_removal(cx: &mut TestAppContext) {
+    let mut model = demo();
+    model.albums[0].cover_key = Some("cover-h1".to_owned());
+    model.covers.insert(
+        "cover-h1".to_owned(),
+        Arc::new(CoverImage::new([2, 1], vec![1, 2, 3, 4, 9, 8, 7, 0]).expect("valid cover")),
+    );
+    // 未被任何专辑引用的 hash 不应准备呈现缓存。
+    model.covers.insert(
+        "unused".to_owned(),
+        Arc::new(CoverImage::new([1, 1], vec![0, 0, 0, 255]).expect("valid cover")),
+    );
+    let (view, cx) = open(cx, model, UiPreferences::default(), 1280.0, 800.0);
+    let _recorder = observe(&view, cx);
+
+    assert!(
+        cx.debug_bounds(leaked("cover-image-cover-h1".to_owned()))
+            .is_some(),
+        "可见专辑应使用真实封面"
+    );
+    assert_eq!(
+        cx.update(|_, app| view.read(app).prepared_cover_keys_for_test()),
+        vec!["cover-h1".to_owned()]
+    );
+
+    // 换 hash：旧图释放，新图按需准备。
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.update_model(
+                |model| {
+                    model.albums[0].cover_key = Some("cover-h2".to_owned());
+                    // 旧 hash 仍在 covers 里，但不再被专辑引用，也应释放。
+                    model.covers.insert(
+                        "cover-h2".to_owned(),
+                        Arc::new(CoverImage::new([1, 1], vec![5, 6, 7, 8]).expect("valid cover")),
+                    );
+                    true
+                },
+                cx,
+            );
+        });
+    });
+    refresh(cx);
+    assert!(
+        cx.debug_bounds(leaked("cover-image-cover-h1".to_owned()))
+            .is_none(),
+        "换 hash 后旧封面不应继续呈现"
+    );
+    assert!(
+        cx.debug_bounds(leaked("cover-image-cover-h2".to_owned()))
+            .is_some()
+    );
+    assert_eq!(
+        cx.update(|_, app| view.read(app).prepared_cover_keys_for_test()),
+        vec!["cover-h2".to_owned()]
+    );
+
+    // 删除：旧缓存释放，槽位回退占位。
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.update_model(
+                |model| {
+                    model.albums[0].cover_key = None;
+                    model.covers.clear();
+                    true
+                },
+                cx,
+            );
+        });
+    });
+    refresh(cx);
+    assert!(
+        cx.debug_bounds(leaked("cover-image-cover-h2".to_owned()))
+            .is_none(),
+        "删除封面后不应继续呈现"
+    );
+    assert!(
+        cx.update(|_, app| view.read(app).prepared_cover_keys_for_test())
+            .is_empty()
+    );
+
+    // 坏/零尺寸：回退占位，不缓存。
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.update_model(
+                |model| {
+                    model.albums[0].cover_key = Some("cover-zero".to_owned());
+                    model.covers.insert(
+                        "cover-zero".to_owned(),
+                        Arc::new(CoverImage::new([0, 0], Vec::new()).expect("shape only")),
+                    );
+                    true
+                },
+                cx,
+            );
+        });
+    });
+    refresh(cx);
+    assert!(
+        cx.debug_bounds(leaked("cover-image-cover-zero".to_owned()))
+            .is_none(),
+        "零尺寸封面应回退占位"
+    );
+    assert!(
+        cx.update(|_, app| view.read(app).prepared_cover_keys_for_test())
+            .is_empty()
+    );
+}
+
+#[gpui::test]
+fn playbar_cover_maps_track_to_album_hash(cx: &mut TestAppContext) {
+    let mut model = demo();
+    model.albums[0].cover_key = Some("playbar-h".to_owned());
+    model.covers.insert(
+        "playbar-h".to_owned(),
+        Arc::new(CoverImage::new([1, 1], vec![30, 20, 10, 255]).expect("valid cover")),
+    );
+    let album_key = model.albums[0].key.clone();
+    let track_id = model
+        .tracks
+        .iter()
+        .find(|track| track.album_key == album_key)
+        .map(|track| track.id.clone())
+        .expect("album has a track");
+    model.playback.track_id = Some(track_id);
+
+    let prefs = UiPreferences {
+        preset: LayoutPreset::Minimal,
+        ..UiPreferences::default()
+    };
+    let (view, cx) = open(cx, model, prefs, 1280.0, 800.0);
+    let _recorder = observe(&view, cx);
+    // Tracks 视图 + Minimal：专辑网格与检查器都不挂载，只剩播放栏封面槽。
+    click(cx, "view-pill-1");
+
+    assert!(
+        cx.debug_bounds(leaked("cover-image-playbar-h".to_owned()))
+            .is_some(),
+        "播放栏应经曲目→专辑映射使用真实封面"
+    );
+    assert_eq!(
+        cx.update(|_, app| view.read(app).prepared_cover_keys_for_test()),
+        vec!["playbar-h".to_owned()]
+    );
+}
+
+// ---------------------------------------------------------------- 标签编辑
+
+fn open_tag_dialog(cx: &mut VisualTestContext, row: &'static str) {
+    click(cx, "nav-tracks");
+    right_click(cx, row);
+    click(cx, "track-menu-edit");
+    refresh(cx);
+    assert!(cx.debug_bounds("tag-dialog").is_some(), "应打开标签对话框");
+}
+
+#[gpui::test]
+fn tag_editor_prefills_edits_and_saves(cx: &mut TestAppContext) {
+    let mut model = demo();
+    model.tracks[1].album_artist = Some("群星".to_owned());
+    model.tracks[1].year = Some(2016);
+    let source = model.tracks[1].clone();
+    let (view, cx) = open(cx, model, UiPreferences::default(), 1040.0, 640.0);
+    let (_recorder, actions, _prefs) = observe(&view, cx);
+    open_tag_dialog(cx, "track-1");
+    actions.borrow_mut().clear();
+
+    // 标题已聚焦：全选后替换；其余字段原样带回。
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("新标题");
+    refresh(cx);
+    click(cx, "tag-save");
+    assert_eq!(
+        *actions.borrow(),
+        vec![UiAction::UpdateTags {
+            track: source.id.clone(),
+            edit: TagEditItem {
+                title: Some("新标题".to_owned()),
+                artist: Some(source.artist.clone()),
+                album: Some(source.album.clone()),
+                album_artist: Some("群星".to_owned()),
+                track_no: Some(source.no),
+                disc_no: None,
+                year: Some(2016),
+            },
+        }]
+    );
+    refresh(cx);
+    assert!(cx.debug_bounds("tag-dialog").is_none(), "保存后关闭");
+}
+
+#[gpui::test]
+fn tag_editor_rejects_bad_numbers_and_escape_discards(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, demo(), UiPreferences::default(), 1040.0, 640.0);
+    let (_recorder, actions, _prefs) = observe(&view, cx);
+    open_tag_dialog(cx, "track-1");
+    actions.borrow_mut().clear();
+
+    for _ in 0..6 {
+        cx.simulate_keystrokes("tab");
+        refresh(cx);
+    }
+    cx.simulate_input("二零一六");
+    refresh(cx);
+    assert!(cx.debug_bounds("tag-number-error").is_some());
+    click(cx, "tag-save");
+    cx.simulate_keystrokes("enter");
+    refresh(cx);
+    assert!(actions.borrow().is_empty(), "非法数字不能保存");
+    assert!(cx.debug_bounds("tag-dialog").is_some());
+
+    cx.simulate_keystrokes("escape");
+    refresh(cx);
+    assert!(cx.debug_bounds("tag-dialog").is_none());
+    assert!(actions.borrow().is_empty());
+}
+
+#[gpui::test]
+fn tag_restore_needs_confirmation_and_fits_min_window(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, demo(), UiPreferences::default(), 1040.0, 640.0);
+    let (_recorder, actions, _prefs) = observe(&view, cx);
+    open_tag_dialog(cx, "track-1");
+    actions.borrow_mut().clear();
+
+    click(cx, "tag-restore");
+    refresh(cx);
+    assert!(actions.borrow().is_empty(), "第一次点击只请求确认");
+    let dialog = bounds(cx, "tag-dialog");
+    assert!(dialog.top() >= px(0.) && dialog.bottom() <= px(640.));
+    click(cx, "tag-restore-keep");
+    refresh(cx);
+    assert!(cx.debug_bounds("tag-restore-confirm").is_none());
+    click(cx, "tag-restore");
+    refresh(cx);
+    click(cx, "tag-restore-confirm");
+    assert_eq!(
+        *actions.borrow(),
+        vec![UiAction::RestoreTags("track-1".to_owned())]
+    );
+}
+
+// ---------------------------------------------------------------- 检查器与播放模式
+
+#[gpui::test]
+fn inspector_converts_album_edits_playing_track_and_lists_queue(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, demo(), UiPreferences::default(), 1280.0, 1400.0);
+    let (_recorder, actions, _prefs) = observe(&view, cx);
+    assert!(cx.debug_bounds("up-next-2").is_some(), "真实队列应列出三首");
+    click(cx, "convert-album");
+    assert_eq!(
+        *actions.borrow(),
+        vec![UiAction::ConvertAlbum("album-0".to_owned())]
+    );
+    click(cx, "edit-tags");
+    refresh(cx);
+    assert!(cx.debug_bounds("tag-dialog").is_some());
+
+    // 空模型：两个按钮都不可用。
+    let (view, cx) = open(
+        cx,
+        UiModel::default(),
+        UiPreferences::default(),
+        1280.0,
+        1400.0,
+    );
+    let (_recorder, actions, _prefs) = observe(&view, cx);
+    click(cx, "convert-album");
+    click(cx, "edit-tags");
+    refresh(cx);
+    assert!(actions.borrow().is_empty());
+    assert!(cx.debug_bounds("tag-dialog").is_none());
+}
+
+#[gpui::test]
+fn shuffle_and_repeat_buttons_emit_once(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, demo(), UiPreferences::default(), 1040.0, 640.0);
+    let (_recorder, actions, _prefs) = observe(&view, cx);
+    click(cx, "shuffle");
+    click(cx, "repeat");
+    assert_eq!(
+        *actions.borrow(),
+        vec![UiAction::ToggleShuffle, UiAction::CycleRepeat]
+    );
+}
+
+// ---------------------------------------------------------------- 键盘列表导航
+
+#[gpui::test]
+fn track_list_arrow_keys_move_focus_and_virtual_scroll(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, huge_model(), UiPreferences::default(), 1280.0, 800.0);
+    let (_recorder, actions, _prefs) = observe(&view, cx);
+    click(cx, "nav-tracks");
+    click(cx, "track-0");
+    refresh(cx);
+    actions.borrow_mut().clear();
+
+    press_key(cx, "down");
+    press_key(cx, "down");
+    press_key(cx, "up");
+    press_key(cx, "enter");
+    assert_eq!(
+        *actions.borrow(),
+        vec![UiAction::PlayTrack("track-1".to_owned())],
+        "方向键只移焦点，Enter 播放当前行"
+    );
+
+    actions.borrow_mut().clear();
+    press_key(cx, "end");
+    refresh(cx);
+    let content = bounds(cx, "content");
+    let last = bounds(cx, "track-9999");
+    assert!(last.bottom() <= content.bottom(), "End 应滚到末行");
+    press_key(cx, "enter");
+    assert_eq!(
+        *actions.borrow(),
+        vec![UiAction::PlayTrack("track-9999".to_owned())]
+    );
+}
+
+#[gpui::test]
+fn album_grid_arrow_keys_move_selection(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, huge_model(), UiPreferences::default(), 1280.0, 800.0);
+    let (_recorder, actions, _prefs) = observe(&view, cx);
+    click(cx, "album-0");
+    press_key(cx, "right");
+    press_key(cx, "end");
+    refresh(cx);
+    assert!(cx.debug_bounds("album-9999").is_some(), "End 应滚到末张");
+    click(cx, "convert-album");
+    assert_eq!(
+        *actions.borrow(),
+        vec![UiAction::ConvertAlbum("album-9999".to_owned())],
+        "焦点移动同时更新选中专辑"
+    );
+}
+
+#[gpui::test]
+fn high_contrast_toggle_commits_preference(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, demo(), UiPreferences::default(), 1280.0, 2400.0);
+    let (_recorder, _actions, prefs) = observe(&view, cx);
+    open_settings_panel(cx);
+    click(cx, "settings-high-contrast");
+    assert_eq!(
+        prefs.borrow().last().map(|prefs| prefs.high_contrast),
+        Some(true)
+    );
+}
+
+// ---------------------------------------------------------------- 插件
+
+fn plugin(id: &str) -> PluginItem {
+    PluginItem {
+        id: id.to_owned(),
+        name: format!("插件 {id}"),
+        version: "1.0.0".to_owned(),
+        panels: vec![PluginPanelItem {
+            id: "main".to_owned(),
+            title: "面板".to_owned(),
+            text: Some("第一行\n第二行".to_owned()),
+            command_ids: vec!["hello".to_owned(), "missing".to_owned()],
+        }],
+        commands: vec![
+            PluginCommandItem {
+                id: "hello".to_owned(),
+                title: "Hello".to_owned(),
+                index: 0,
+            },
+            PluginCommandItem {
+                id: "extra".to_owned(),
+                title: "Extra".to_owned(),
+                index: 1,
+            },
+        ],
+        importers: vec![PluginImporterItem {
+            id: "csv".to_owned(),
+            title: "CSV".to_owned(),
+            extensions: vec!["csv".to_owned()],
+        }],
+        sources: vec![PluginSourceItem {
+            id: "web".to_owned(),
+            title: "在线".to_owned(),
+        }],
+        ..PluginItem::default()
+    }
+}
+
+fn plugin_model(plugins: Vec<PluginItem>) -> UiModel {
+    UiModel {
+        plugins,
+        plugin_source_results: vec![PluginSourceResultItem {
+            plugin: "p".to_owned(),
+            source: "web".to_owned(),
+            tracks: vec![PluginSourceTrackItem {
+                title: "远程曲目".to_owned(),
+                artist: "艺术家".to_owned(),
+                album: "专辑".to_owned(),
+                url: "https://example.com/a.mp3".to_owned(),
+            }],
+            error: None,
+        }],
+        ..UiModel::default()
+    }
+}
+
+const PLUGIN_BUTTONS: [&str; 5] = [
+    "plugin-command-p-main-hello",
+    "plugin-command-p-extra",
+    "plugin-import-p-csv",
+    "plugin-source-p-web",
+    "plugin-play-p-web-0",
+];
+
+#[gpui::test]
+fn plugin_buttons_emit_matching_actions(cx: &mut TestAppContext) {
+    let model = plugin_model(vec![plugin("p")]);
+    let (view, cx) = open(cx, model, UiPreferences::default(), 1040.0, 2400.0);
+    let (_recorder, actions, _prefs) = observe(&view, cx);
+    click(cx, "nav-sources");
+    for button in PLUGIN_BUTTONS {
+        click(cx, button);
+    }
+    click(cx, "plugin-toggle-p");
+    click(cx, "plugin-reload");
+    let (plugin, source) = ("p".to_owned(), "web".to_owned());
+    assert_eq!(
+        *actions.borrow(),
+        vec![
+            UiAction::RunPluginCommand {
+                plugin: plugin.clone(),
+                index: 0
+            },
+            UiAction::RunPluginCommand {
+                plugin: plugin.clone(),
+                index: 1
+            },
+            UiAction::RunPluginImport {
+                plugin: plugin.clone(),
+                importer: "csv".to_owned()
+            },
+            UiAction::RunPluginSource {
+                plugin: plugin.clone(),
+                source: source.clone(),
+                query: String::new()
+            },
+            UiAction::PlayPluginSourceTrack {
+                plugin: plugin.clone(),
+                source,
+                index: 0
+            },
+            UiAction::SetPluginEnabled {
+                plugin,
+                enabled: false
+            },
+            UiAction::ReloadPlugins,
+        ]
+    );
+}
+
+#[gpui::test]
+fn plugin_source_query_is_submitted_without_global_shortcuts(cx: &mut TestAppContext) {
+    let model = plugin_model(vec![plugin("p")]);
+    let (view, cx) = open(cx, model, UiPreferences::default(), 1040.0, 2400.0);
+    let (_recorder, actions, _prefs) = observe(&view, cx);
+    click(cx, "nav-sources");
+    let browse = bounds(cx, "plugin-source-p-web");
+    cx.simulate_click(
+        point(browse.left() - px(60.), browse.center().y),
+        Modifiers::default(),
+    );
+    refresh(cx);
+    cx.simulate_input("jazz");
+    cx.simulate_keystrokes("space");
+    cx.simulate_keystrokes("enter");
+    refresh(cx);
+    assert_eq!(
+        *actions.borrow(),
+        vec![UiAction::RunPluginSource {
+            plugin: "p".to_owned(),
+            source: "web".to_owned(),
+            query: "jazz".to_owned()
+        }]
+    );
+}
+
+#[gpui::test]
+fn disabled_or_broken_plugins_are_inert(cx: &mut TestAppContext) {
+    let disabled = PluginItem {
+        enabled: false,
+        ..plugin("p")
+    };
+    let broken = PluginItem {
+        error: Some("坏模块".to_owned()),
+        ..plugin("p")
+    };
+    for item in [disabled, broken] {
+        let model = plugin_model(vec![item]);
+        let (view, cx) = open(cx, model, UiPreferences::default(), 1040.0, 2400.0);
+        let (_recorder, actions, _prefs) = observe(&view, cx);
+        click(cx, "nav-sources");
+        for button in PLUGIN_BUTTONS {
+            click(cx, button);
+        }
+        assert!(actions.borrow().is_empty(), "{:?}", actions.borrow());
+        assert!(cx.debug_bounds("plugin-toggle-p").is_some());
+    }
+}
+
+#[gpui::test]
+fn remember_and_global_hotkeys_are_opt_in(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, demo(), UiPreferences::default(), 1280.0, 2600.0);
+    let (_recorder, actions, prefs) = observe(&view, cx);
+    click(cx, "nav-sources");
+    click(cx, "remote-url");
+    cx.simulate_input("https://music.example.com");
+    click(cx, "remote-api-key");
+    cx.simulate_input("fake");
+    click(cx, "remote-remember");
+    click(cx, "remote-connect");
+    assert!(matches!(
+        actions.borrow().last(),
+        Some(UiAction::ConnectRemote { remember: true, .. })
+    ));
+
+    open_settings_panel(cx);
+    click(cx, "settings-global-hotkeys");
+    assert_eq!(
+        prefs.borrow().last().map(|prefs| prefs.global_hotkeys),
+        Some(true)
     );
 }

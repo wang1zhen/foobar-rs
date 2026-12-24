@@ -6,19 +6,26 @@
 //! [`RemoteEvent::Error`]; the worker never panics on server responses and
 //! never prints credentials.
 //!
-//! Downloads are cache-then-play: the whole track lands in a local file before
-//! playback. Streaming while downloading, cancellation and resumable/partial
-//! downloads are not implemented yet. Every event echoes the `session` of the
-//! command that caused it; downloads and scrobbles also echo a caller `request`
-//! generation, so replies for the same track can be told apart. A download
-//! aborts after 30 seconds without data but has no overall time limit.
+//! Browsing commands run one after another. Downloads and cover requests run
+//! as separate tasks so they never delay browsing;
+//! [`RemoteCommand::CancelDownloads`], a new connection, `Disconnect` and
+//! `Shutdown` abort them. Aborted downloads send no event, but their
+//! [`Transfer`] reports failure and the temporary file is removed. Every event
+//! echoes the `session` of the command that caused it; downloads and scrobbles
+//! also echo a caller `request` generation, so replies for the same track can be
+//! told apart. A download aborts after 30 seconds without data but has no
+//! overall time limit.
 
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
+use fb_core::Transfer;
 use tokio::sync::mpsc::{self as tokio_mpsc, UnboundedReceiver, UnboundedSender};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use crate::auth::Auth;
 use crate::client::{NavidromeClient, StreamOptions};
@@ -27,6 +34,9 @@ use crate::model::{Album, SearchQuery, ServerInfo, Song};
 use crate::NavidromeConfig;
 
 const NOT_CONNECTED: &str = "未连接";
+/// Requested cover edge length in pixels.
+const COVER_SIZE: u32 = 320;
+const MAX_COVER_REQUESTS: usize = 4;
 
 #[derive(Debug)]
 pub enum RemoteCommand {
@@ -55,6 +65,13 @@ pub enum RemoteCommand {
         id: String,
         dest: PathBuf,
         format: Option<String>,
+        progress: Arc<Transfer>,
+    },
+    CancelDownloads,
+    /// Failures are silent: a missing cover is not worth interrupting anyone.
+    CoverArt {
+        session: u64,
+        id: String,
     },
     Scrobble {
         session: u64,
@@ -115,6 +132,11 @@ pub enum RemoteEvent {
         path: PathBuf,
         bytes: u64,
     },
+    CoverArt {
+        session: u64,
+        id: String,
+        data: Vec<u8>,
+    },
     Scrobbled {
         session: u64,
         request: u64,
@@ -163,10 +185,8 @@ impl RemoteHandle {
         self.events.try_recv().ok()
     }
 
-    /// Sends `Shutdown` and waits for the worker. A JSON request is bounded by
-    /// the HTTP timeout and a download aborts after 30 seconds without data, but
-    /// a download has no overall limit and cannot be cancelled, so shutdown can
-    /// still wait for a long transfer to finish.
+    /// Sends `Shutdown` and waits for the worker. Downloads are aborted; a
+    /// pending browsing request is bounded by the HTTP timeout.
     pub fn shutdown(&mut self) {
         let _ = self.commands.send(RemoteCommand::Shutdown);
         if let Some(thread) = self.thread.take() {
@@ -184,11 +204,19 @@ impl Drop for RemoteHandle {
 
 async fn worker_loop(mut commands: UnboundedReceiver<RemoteCommand>, events: Sender<RemoteEvent>) {
     let mut client: Option<NavidromeClient> = None;
+    // Dropping a set aborts its tasks, so leaving the loop cancels everything.
+    let mut downloads = JoinSet::new();
+    let mut covers = JoinSet::new();
+    let cover_slots = Arc::new(Semaphore::new(MAX_COVER_REQUESTS));
 
     while let Some(command) = commands.recv().await {
+        while downloads.try_join_next().is_some() {}
+        while covers.try_join_next().is_some() {}
         let event = match command {
             RemoteCommand::Connect { session, url, auth } => {
                 let operation = RemoteOperation::Connect;
+                downloads.abort_all();
+                covers.abort_all();
                 match connect(&url, auth).await {
                     Ok((connected, server, extensions)) => {
                         client = Some(connected);
@@ -263,6 +291,7 @@ async fn worker_loop(mut commands: UnboundedReceiver<RemoteCommand>, events: Sen
                 id,
                 dest,
                 format,
+                progress,
             } => {
                 let operation = RemoteOperation::Download {
                     request,
@@ -270,23 +299,52 @@ async fn worker_loop(mut commands: UnboundedReceiver<RemoteCommand>, events: Sen
                 };
                 match &client {
                     Some(client) => {
-                        let options = StreamOptions {
-                            format,
-                            ..StreamOptions::default()
-                        };
-                        match client.download(&id, &options, &dest).await {
-                            Ok(bytes) => RemoteEvent::Downloaded {
-                                session,
-                                request,
-                                id,
-                                path: dest,
-                                bytes,
-                            },
-                            Err(error) => failure(session, operation, &error),
-                        }
+                        let client = client.clone();
+                        let events = events.clone();
+                        downloads.spawn(async move {
+                            let options = StreamOptions {
+                                format,
+                                ..StreamOptions::default()
+                            };
+                            let event = match client.download(&id, &options, &dest, &progress).await
+                            {
+                                Ok(bytes) => RemoteEvent::Downloaded {
+                                    session,
+                                    request,
+                                    id,
+                                    path: dest,
+                                    bytes,
+                                },
+                                Err(error) => failure(session, operation, &error),
+                            };
+                            let _ = events.send(event);
+                        });
+                        continue;
                     }
-                    None => not_connected(session, operation),
+                    None => {
+                        progress.finish(false);
+                        not_connected(session, operation)
+                    }
                 }
+            }
+            RemoteCommand::CancelDownloads => {
+                downloads.abort_all();
+                continue;
+            }
+            RemoteCommand::CoverArt { session, id } => {
+                if let Some(client) = client.clone() {
+                    let events = events.clone();
+                    let slots = Arc::clone(&cover_slots);
+                    covers.spawn(async move {
+                        let Ok(_slot) = slots.acquire().await else {
+                            return;
+                        };
+                        if let Ok(data) = client.cover_art(&id, COVER_SIZE).await {
+                            let _ = events.send(RemoteEvent::CoverArt { session, id, data });
+                        }
+                    });
+                }
+                continue;
             }
             RemoteCommand::Scrobble {
                 session,
@@ -315,6 +373,8 @@ async fn worker_loop(mut commands: UnboundedReceiver<RemoteCommand>, events: Sen
             }
             RemoteCommand::Disconnect => {
                 client = None;
+                downloads.abort_all();
+                covers.abort_all();
                 continue;
             }
             RemoteCommand::Shutdown => break,

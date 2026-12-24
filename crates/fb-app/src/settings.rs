@@ -1,6 +1,6 @@
 //! 应用配置目录与持久化设置。
 //!
-//! 设置只放本地偏好；远程凭据一律不入盘。
+//! 设置只放本地偏好；远程凭据只进系统钥匙串，不写这里。
 
 use std::{
     collections::HashSet,
@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use fb_core::RepeatMode;
 use fb_ui::{LibraryFolder, RadioStationItem, UiPreferences};
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +29,14 @@ pub struct Settings {
     #[serde(default)]
     pub radio_stations: Vec<RadioStationItem>,
     pub volume: f32,
-    /// 界面偏好：主题、分栏宽度、布局树（不含任何凭据）。
+    #[serde(default)]
+    pub repeat: RepeatMode,
+    #[serde(default)]
+    pub shuffle: bool,
+    /// 凭据已存入系统钥匙串的服务器；启动时自动连接。
+    #[serde(default)]
+    pub remote_server: Option<String>,
+    /// 界面偏好：主题、分栏宽度、布局预设（不含任何凭据）。
     pub ui: UiPreferences,
 }
 
@@ -41,6 +49,9 @@ impl Default for Settings {
             radio_stations: Vec::new(),
             // 与界面初始音量一致，避免首次播放突然满音量。
             volume: 0.7,
+            repeat: RepeatMode::Off,
+            shuffle: false,
+            remote_server: None,
             ui: UiPreferences::default(),
         }
     }
@@ -334,7 +345,7 @@ mod tests {
         let path = dir.path().join("settings.json");
         let mut settings = Settings::default();
         settings.ui.nav_width = 256.0;
-        settings.ui.set_theme(fb_ui::egui::Theme::Light);
+        settings.ui.theme = "light".to_owned();
         settings.ui.preset = fb_ui::LayoutPreset::Focus;
         settings.ui.playbar_height = 120.0;
 

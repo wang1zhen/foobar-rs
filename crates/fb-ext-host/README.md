@@ -1,22 +1,20 @@
-# fb-ext-host — WASM host boundary (M0/M3)
+# fb-ext-host — WASM host boundary
 
-M0 proves the host boundary: load a core wasm module, call an export, let the
-guest call one host import, enforce fuel/memory limits, and turn traps, corrupt
-modules and missing exports into errors instead of panics. M3 adds the fixed
-command ABI and manifest command/panel declarations. There is still no plugin
-UI, no permission enforcement, no file/network access, no DSP and no background
-thread here.
+Loads a core wasm module, runs its commands, importers and remote sources, and
+turns traps, corrupt modules and missing exports into errors instead of panics.
+The plugin UI and the background thread live in `fb-app`/`fb-ui`; DSP plugins
+are not supported.
 
 ## v0 ABI decision: core wasm + JSON
 
 - Plugins are `wasm32-unknown-unknown` core modules. WASI is **not** linked; a
   module importing `wasi_snapshot_preview1` fails to instantiate.
-- The only host import in M0 is `host.ping() -> i32`.
+- Host imports: `host.ping`, `host.read_file` (needs `read_files`; only during an
+  import, only the picked file's directory) and `host.http_get` (needs
+  `network_access`; only the source's allowed hosts). See `docs/plugin-sdk.md`.
 - v0 commands/metadata/panels/settings travel as UTF-8 JSON in linear memory
-  using the serde DTOs in `fb-ext-api`. The command ABI below is the M3 slice;
-  the alloc/invoke envelope for JSON payloads and host-mediated permission calls
-  are still pending, and keeping the boundary in serialized DTOs means they can
-  move to WIT later per function.
+  using the serde DTOs in `fb-ext-api`, so they can move to WIT later per
+  function.
 - The manifest is validated before compilation: non-empty id, a compatible
   `api_version`, non-empty and unique command/panel declarations, and the
   declaration-level permissions below. While the API major is 0, the minor is
@@ -49,9 +47,8 @@ list.
 
 Permissions are checked at declaration level: a non-empty `commands` list
 requires `register_commands`, and a non-empty `panels` list requires
-`declare_panels`. Missing permissions are a `ManifestError`. This is still not a
-runtime capability executor: there is no file/network permission enforcement
-yet.
+`declare_panels`. Missing permissions are a `ManifestError`. File and network
+permissions are also enforced at run time by the host imports.
 
 Panels carry an optional plain-text `text` body plus a list of command ids from
 `manifest.commands`. The text is rendered as text by the host; HTML, Markdown
@@ -76,9 +73,8 @@ after loading; it fails with `HostError::CommandCountMismatch` when
 
 `examples/plugins/hello/` is a no-host-import core wasm plugin declaring two
 commands (`Hello`, `World`) and one panel. The test suite loads it through
-`wat::parse_file` and runs it directly. Once the plugin manager defines an
-install directory (M4), copy that folder there as-is; `entry` is relative to the
-plugin directory.
+`wat::parse_file` and runs it directly. Install it by
+copying the folder into `<data>/plugins/`; `entry` is relative to it.
 
 ## Component model / WIT probe
 
@@ -105,13 +101,14 @@ of the transport.
 - Structure: at most 1 linear memory, 1 table, 4096 table elements and 1
   instance per store. Multi-memory modules and oversized tables fail at
   instantiation.
-- Defaults are deliberately small (10M fuel, 16 MiB); real quotas are tuned in
-  M4. Wall-clock timeouts need epoch deadlines (`Config::epoch_interruption`),
-  which M0 does not implement because no host thread drives the ticker yet.
+- Wall clock: `HostConfig::call_timeout` (30 s), restored by `reset_fuel`. It is
+  checked in host calls, the only place a guest can wait; computation is bounded
+  by fuel, so no epoch ticker is needed.
+- Defaults are deliberately small (10M fuel, 16 MiB).
 
 ## Versions and platform notes
 
-- `wasmtime =50.0.2` (latest stable; 51.0.0 is still RC), default features off;
+- `wasmtime =50.0.5`, default features off;
   enabled: `cranelift`, `runtime`, `std`, `wat`, `component-model`.
 - wasmtime 50 requires Rust 1.97; the workspace MSRV is 1.97 and this crate
   inherits it (`rust-version.workspace = true`). The toolchain used here is
@@ -122,15 +119,9 @@ of the transport.
 - macOS: the app bundle's hardened runtime needs
   `com.apple.security.cs.allow-jit`; `cargo test` works without it.
 - Windows: no special configuration; AV/EDR may slow JIT compilation.
-- None of the above is verified on real macOS/Windows hosts in M0. Only the
+- None of the above is verified on real macOS/Windows hosts. Only the
   Linux test suite was run.
 
-## M3 TODOs
+## Not implemented
 
-- Runtime permission executor for file/network calls through host allowlists,
-  deny by default, plus the user grant UI in M4.
-- GUI panel rendering of the declared text and command buttons, and the settings
-  UI.
-- Epoch-based wall-clock timeout plus per-plugin call quota.
-- Plugin lifecycle: discovery from directory/zip, enable/disable/uninstall,
-  error reporting, and a Rust plugin template.
+- Per-plugin call quota, a user grant UI, signing, and a plugin settings API.

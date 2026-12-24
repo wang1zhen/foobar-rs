@@ -1,9 +1,10 @@
 //! HTTP client: request signing, endpoints, and binary response checking.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use fb_core::Transfer;
 use reqwest::{Client, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -19,6 +20,8 @@ use crate::model::{
 
 /// Maximum time without any response data before a download is aborted.
 const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Larger cover responses are rejected.
+const MAX_COVER_BYTES: usize = 10 * 1024 * 1024;
 
 /// Options for `stream`. With no options at all, `format=raw` is requested so
 /// byte-range seeking stays possible.
@@ -76,6 +79,7 @@ impl StreamProbe {
     }
 }
 
+#[derive(Clone)]
 pub struct NavidromeClient {
     config: NavidromeConfig,
     http: Client,
@@ -218,7 +222,22 @@ impl NavidromeClient {
     /// the temporary file. The download client has a connect timeout and no
     /// overall timeout, but aborts when no data arrives for 30 seconds. Returns
     /// the number of bytes written.
-    pub async fn download(&self, id: &str, options: &StreamOptions, dest: &Path) -> Result<u64> {
+    ///
+    /// `progress` tracks the bytes flushed to [`part_path`], so a player can read
+    /// the file while it grows. Dropping the future cancels the download: the
+    /// temporary file is removed and `progress` reports failure.
+    pub async fn download(
+        &self,
+        id: &str,
+        options: &StreamOptions,
+        dest: &Path,
+        progress: &Transfer,
+    ) -> Result<u64> {
+        let mut part = PartFile {
+            path: part_path(dest),
+            progress,
+            created: false,
+        };
         let request = self
             .download_http
             .get(self.stream_url(id, options).into_url());
@@ -237,19 +256,34 @@ impl NavidromeClient {
         if let Some(parent) = dest.parent().filter(|path| !path.as_os_str().is_empty()) {
             tokio::fs::create_dir_all(parent).await.map_err(io_error)?;
         }
-        let part = dest.with_extension("part");
-        let bytes = match write_body(response, &prefix, &part).await {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                let _ = tokio::fs::remove_file(&part).await;
-                return Err(error);
-            }
-        };
-        if let Err(error) = tokio::fs::rename(&part, dest).await {
-            let _ = tokio::fs::remove_file(&part).await;
-            return Err(io_error(error));
-        }
+        part.created = true;
+        let bytes = write_body(response, &prefix, &part.path, progress).await?;
+        tokio::fs::rename(&part.path, dest)
+            .await
+            .map_err(io_error)?;
+        progress.finish(true);
+        part.created = false;
         Ok(bytes)
+    }
+
+    /// Fetches a cover scaled by the server to at most `size` pixels.
+    pub async fn cover_art(&self, id: &str, size: u32) -> Result<Vec<u8>> {
+        let url = self.build_url(
+            "getCoverArt",
+            &[("id", id.to_string()), ("size", size.to_string())],
+        );
+        let mut response = self.http.get(url).send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(Error::HttpStatus(status.as_u16()));
+        }
+        let content_type = header(response.headers(), "content-type");
+        let body = read_prefix(&mut response, MAX_COVER_BYTES + 1).await?;
+        check_binary_content(content_type.as_deref(), &body)?;
+        if body.len() > MAX_COVER_BYTES {
+            return Err(Error::Malformed("cover image is too large".into()));
+        }
+        Ok(body)
     }
 
     /// `submission = false` records now-playing; `true` records a play.
@@ -301,6 +335,28 @@ impl NavidromeClient {
             }
         }
         url
+    }
+}
+
+/// Temporary file used by [`NavidromeClient::download`] for `dest`.
+pub fn part_path(dest: &Path) -> PathBuf {
+    dest.with_extension("part")
+}
+
+/// Cleans up after failed and cancelled downloads.
+struct PartFile<'a> {
+    path: PathBuf,
+    progress: &'a Transfer,
+    created: bool,
+}
+
+impl Drop for PartFile<'_> {
+    fn drop(&mut self) {
+        // No effect after a successful `finish(true)`.
+        self.progress.finish(false);
+        if self.created {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -372,13 +428,20 @@ async fn read_prefix_idle(response: &mut reqwest::Response, limit: usize) -> Res
     Ok(body)
 }
 
-async fn write_body(response: reqwest::Response, prefix: &[u8], part: &Path) -> Result<u64> {
+async fn write_body(
+    response: reqwest::Response,
+    prefix: &[u8],
+    part: &Path,
+    progress: &Transfer,
+) -> Result<u64> {
     let mut response = response;
     let mut file = tokio::fs::File::create(part).await.map_err(io_error)?;
     let mut bytes = 0u64;
     if !prefix.is_empty() {
         file.write_all(prefix).await.map_err(io_error)?;
+        file.flush().await.map_err(io_error)?;
         bytes += prefix.len() as u64;
+        progress.advance(prefix.len() as u64);
     }
     loop {
         let chunk = tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, response.chunk())
@@ -388,9 +451,11 @@ async fn write_body(response: reqwest::Response, prefix: &[u8], part: &Path) -> 
             break;
         };
         file.write_all(&chunk).await.map_err(io_error)?;
+        // Only flushed bytes are visible to a concurrent reader.
+        file.flush().await.map_err(io_error)?;
         bytes += chunk.len() as u64;
+        progress.advance(chunk.len() as u64);
     }
-    file.flush().await.map_err(io_error)?;
     Ok(bytes)
 }
 

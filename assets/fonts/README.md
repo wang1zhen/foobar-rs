@@ -1,27 +1,17 @@
 # 随包字体与许可
 
-界面不依赖系统字体：两套字体都被编译进二进制（`include_bytes!`），运行时装机无需安装任何字体。
+两款字体都用 `include_bytes!` 编进二进制，均为未修改字形的 Regular，许可为 SIL Open Font License 1.1。
 
-## Noto Sans SC Regular — `NotoSansSC-Regular.ttf`
+| 文件 | 用途 | 版本与来源 | 许可文本 |
+| --- | --- | --- | --- |
+| `NotoSans-Regular.ttf` | 西文、数字、西文标点 | 2.015，[notofonts/latin-greek-cyrillic](https://github.com/notofonts/latin-greek-cyrillic) | `OFL-NotoSans.txt` |
+| `NotoSansCJKsc-Regular.otf` | Noto Sans 没有的字：中文、假名、韩文、符号 | 2.004，[notofonts/noto-cjk](https://github.com/notofonts/noto-cjk)；从 `NotoSansCJK-Regular.ttc` 取出 `Noto Sans CJK SC` | `OFL-NotoSansCJK.txt` |
 
-- 用途：正文、中文界面、拉丁字母与数字的默认字面。
-- 来源：Google Fonts 仓库 `ofl/notosanssc/NotoSansSC[wght].ttf`（可变字体）。
-- 处理：用 `fontTools.varLib.instancer` 取 `wght=400` 的静态实例；可变字体默认轴为 100（Thin），
-  直接使用会偏细，因此这里固定到 Regular。
-- 许可：SIL Open Font License 1.1，见同目录 `OFL-NotoSansSC.txt`（Copyright 2014-2021 Adobe，
-  保留字体名 “Source”；Noto Sans SC 名称本身不含该保留名）。
+## 说明
 
-## Space Grotesk Medium — `SpaceGrotesk-Medium.ttf`
-
-- 用途：品牌字、区块标题、数字展示，让拉丁字面更有性格。
-- 来源：Google Fonts 仓库 `ofl/spacegrotesk/SpaceGrotesk[wght].ttf`（可变字体）。
-- 处理：用 `fontTools.varLib.instancer` 取 `wght=500` 的静态实例。
-- 许可：SIL Open Font License 1.1，见同目录 `OFL-SpaceGrotesk.txt`。
-
-## 覆盖范围说明
-
-- Noto Sans SC 覆盖简体中文常用字与拉丁、标点；Space Grotesk 只覆盖拉丁。
-- egui 按字族回退顺序找字形：比例字体为 `Noto Sans SC`（覆盖中英），展示字族为
-  `Space Grotesk → Noto Sans SC`。
-- 生僻字、日文假名、韩文、emoji 目前没有专门的随包字体，会退到 egui 自带字体（emoji 部分可用）。
-  三平台输入法与高 DPI 仍需实机验收。
+- 主字体是 `Noto Sans`，`Noto Sans CJK SC` 作为显式回退（见 `crates/fb-ui/src/gpui_view/theme.rs`）。
+- 汉字统一用简体中文字形，日文曲名里的汉字也是如此。
+- 中文引号、省略号在 Noto Sans 里也有，因此显示为西文宽度。
+- **Windows/macOS**：GPUI 在这两个平台只从系统已安装的字体里找回退字体，用不到随包的 CJK 字体；
+  没有安装 Noto Sans CJK SC 时，中文由系统字体（如微软雅黑、苹方）显示。
+- emoji 没有随包字体，使用系统字体。

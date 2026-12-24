@@ -70,6 +70,8 @@ pub(crate) struct SettingsState {
     focus_scan: FocusHandle,
     focus_edit_layout: FocusHandle,
     focus_presets: [FocusHandle; 4],
+    focus_contrast: FocusHandle,
+    focus_hotkeys: FocusHandle,
     pub(crate) audio: AudioSettingsState,
     pub(crate) columns: ColumnSettingsState,
     pub(crate) shortcuts: ShortcutSettingsState,
@@ -105,6 +107,8 @@ impl SettingsState {
             focus_scan: handle(),
             focus_edit_layout: handle(),
             focus_presets: std::array::from_fn(|_| handle()),
+            focus_contrast: handle(),
+            focus_hotkeys: handle(),
             audio: AudioSettingsState::new(cx),
             columns: ColumnSettingsState::new(palette, cx),
             shortcuts: ShortcutSettingsState::new(palette, cx),
@@ -218,6 +222,16 @@ impl SettingsState {
         self.last_folders = folders.to_vec();
     }
 
+    pub(crate) fn set_palette(&mut self, palette: Palette, cx: &mut Context<GpuiView>) {
+        for row in &self.rows {
+            for input in [&row.path, &row.excludes] {
+                input.update(cx, |input, cx| input.set_palette(palette, cx));
+            }
+        }
+        self.columns.set_palette(palette, cx);
+        self.shortcuts.set_palette(palette, cx);
+    }
+
     /// 设置里的单行输入是否正在 IME 组合；组合期间 Tab/Esc 都让给输入法。
     pub(crate) fn field_composing(&self, window: &Window, cx: &Context<GpuiView>) -> bool {
         self.rows.iter().any(|row| {
@@ -244,7 +258,9 @@ impl SettingsState {
         order.extend(self.audio.focus_order());
         order.extend(self.focus_presets.iter().cloned());
         order.push(self.focus_edit_layout.clone());
+        order.push(self.focus_contrast.clone());
         order.extend(self.columns.focus_order(&prefs.columns, cx));
+        order.push(self.focus_hotkeys.clone());
         order.extend(self.shortcuts.focus_order(cx));
         order
     }
@@ -634,6 +650,16 @@ impl GpuiView {
                     this.close_settings(window, cx);
                     this.enter_layout_edit(window, cx);
                 },
+            ))
+            .child(settings_toggle(
+                "settings-high-contrast",
+                "高对比配色",
+                self.prefs.high_contrast,
+                &self.settings.focus_contrast,
+                &self.settings.bounds,
+                p,
+                cx,
+                |this, cx| this.toggle_high_contrast(cx),
             ));
         let columns = div()
             .flex()
@@ -646,6 +672,19 @@ impl GpuiView {
             .flex_col()
             .gap(px(SPACE_S))
             .child(divider(p))
+            .child(settings_toggle(
+                "settings-global-hotkeys",
+                "全局热键（Ctrl+Alt+播放、上一首、下一首的主键）",
+                self.prefs.global_hotkeys,
+                &self.settings.focus_hotkeys,
+                &self.settings.bounds,
+                p,
+                cx,
+                |this, cx| {
+                    this.prefs.global_hotkeys = !this.prefs.global_hotkeys;
+                    this.commit_prefs(cx);
+                },
+            ))
             .child(self.render_shortcuts_settings(p, cx));
         let sections = vec![
             library.into_any_element(),

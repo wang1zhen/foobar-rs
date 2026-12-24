@@ -23,4 +23,4 @@ pub use model::{
     ScanReport, TagEdit, TrackRecord,
 };
 pub use query::{AutoPlaylistQuery, QueryError};
-pub use scan::{ScanOptions, scan_dir, scan_dir_with_options};
+pub use scan::{ScanOptions, scan_dir, scan_dir_incremental, scan_dir_with_options};

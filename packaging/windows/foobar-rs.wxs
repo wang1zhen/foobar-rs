@@ -16,7 +16,11 @@
     <MediaTemplate EmbedCab="yes" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="INSTALLFOLDER" Name="foobar-rs" />
+      <Directory Id="INSTALLFOLDER" Name="foobar-rs">
+        <Directory Id="AssetsDir" Name="assets">
+          <Directory Id="FontLicenseDir" Name="fonts" />
+        </Directory>
+      </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder">
       <Directory Id="ProgramMenuDir" Name="foobar-rs" />
@@ -33,6 +37,18 @@
       <Component Id="License" Guid="*">
         <File Id="License" Source="$(var.SourceDir)\LICENSE" KeyPath="yes" />
       </Component>
+      <Component Id="ThirdParty" Guid="*">
+        <File Id="ThirdParty" Source="$(var.SourceDir)\THIRD_PARTY.md" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="FontLicenseDir">
+      <Component Id="OflNotoSans" Guid="*">
+        <File Id="OflNotoSans" Source="$(var.SourceDir)\assets\fonts\OFL-NotoSans.txt" KeyPath="yes" />
+      </Component>
+      <Component Id="OflNotoSansCjk" Guid="*">
+        <File Id="OflNotoSansCjk" Source="$(var.SourceDir)\assets\fonts\OFL-NotoSansCJK.txt" KeyPath="yes" />
+      </Component>
     </DirectoryRef>
 
     <Component Id="StartMenuShortcut" Directory="ProgramMenuDir" Guid="*">
@@ -47,6 +63,9 @@
       <ComponentRef Id="AppExe" />
       <ComponentRef Id="Readme" />
       <ComponentRef Id="License" />
+      <ComponentRef Id="ThirdParty" />
+      <ComponentRef Id="OflNotoSans" />
+      <ComponentRef Id="OflNotoSansCjk" />
       <ComponentRef Id="StartMenuShortcut" />
     </Feature>
   </Package>

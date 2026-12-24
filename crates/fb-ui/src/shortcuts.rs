@@ -1,7 +1,5 @@
 //! 快捷键：命令、组合键解析与匹配。
 
-use egui::{Key, Modifiers};
-
 /// 界面内建命令（与 [`crate::prefs::ShortcutPrefs`] 的键名一一对应）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -90,7 +88,7 @@ impl KeyCombo {
                     if key.is_some() {
                         return None;
                     }
-                    key = Some(key_from_name(part)?);
+                    key = Some(Key::from_name(part)?);
                 }
             }
         }
@@ -114,33 +112,117 @@ impl KeyCombo {
         if self.alt {
             text.push_str("Alt+");
         }
-        text.push_str(&key_display(self.key));
+        text.push_str(match self.key.name() {
+            "Comma" => ",",
+            "Period" => ".",
+            name => name,
+        });
         text
     }
-
-    /// 修饰键必须完全一致；macOS 上 Command 视作 Ctrl。
-    pub fn matches(self, modifiers: &Modifiers) -> bool {
-        let ctrl = modifiers.ctrl || (cfg!(target_os = "macos") && modifiers.command);
-        ctrl == self.ctrl && modifiers.shift == self.shift && modifiers.alt == self.alt
-    }
 }
 
-fn key_display(key: Key) -> String {
-    match key {
-        Key::Comma => ",".to_owned(),
-        Key::Period => ".".to_owned(),
-        other => other.name().to_owned(),
-    }
-}
+/// 快捷键主键，用规范英文名标识；名称就是设置文件里的持久化格式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Key(&'static str);
 
-fn key_from_name(name: &str) -> Option<Key> {
-    if let Some(key) = Key::from_name(name) {
-        return Some(key);
+/// 规范名在前，其余是可接受的别名（全部大小写不敏感）。
+const KEYS: &[&[&str]] = &[
+    &["Down", "ArrowDown"],
+    &["Left", "ArrowLeft"],
+    &["Right", "ArrowRight"],
+    &["Up", "ArrowUp"],
+    &["Escape", "Esc"],
+    &["Tab"],
+    &["Backspace"],
+    &["Enter", "Return"],
+    &["Insert"],
+    &["Delete"],
+    &["Home"],
+    &["End"],
+    &["PageUp"],
+    &["PageDown"],
+    &["Space"],
+    &["Comma", ","],
+    &["Minus", "-"],
+    &["Period", "."],
+    &["Equals", "=", "Equal"],
+    &["Semicolon", ";"],
+    &["Backslash", "\\"],
+    &["Slash", "/"],
+    &["OpenBracket", "[", "BracketLeft"],
+    &["CloseBracket", "]", "BracketRight"],
+    &["Backtick", "`", "Backquote", "Grave"],
+    &["Quote", "'"],
+    &["0"],
+    &["1"],
+    &["2"],
+    &["3"],
+    &["4"],
+    &["5"],
+    &["6"],
+    &["7"],
+    &["8"],
+    &["9"],
+    &["A"],
+    &["B"],
+    &["C"],
+    &["D"],
+    &["E"],
+    &["F"],
+    &["G"],
+    &["H"],
+    &["I"],
+    &["J"],
+    &["K"],
+    &["L"],
+    &["M"],
+    &["N"],
+    &["O"],
+    &["P"],
+    &["Q"],
+    &["R"],
+    &["S"],
+    &["T"],
+    &["U"],
+    &["V"],
+    &["W"],
+    &["X"],
+    &["Y"],
+    &["Z"],
+    &["F1"],
+    &["F2"],
+    &["F3"],
+    &["F4"],
+    &["F5"],
+    &["F6"],
+    &["F7"],
+    &["F8"],
+    &["F9"],
+    &["F10"],
+    &["F11"],
+    &["F12"],
+    &["F13"],
+    &["F14"],
+    &["F15"],
+    &["F16"],
+    &["F17"],
+    &["F18"],
+    &["F19"],
+    &["F20"],
+    &["F21"],
+    &["F22"],
+    &["F23"],
+    &["F24"],
+];
+
+impl Key {
+    pub fn name(self) -> &'static str {
+        self.0
     }
-    // 大小写不敏感：`space` / `f2` / `right` 也能识别。
-    let mut chars = name.chars();
-    let first = chars.next()?;
-    let mut capitalized: String = first.to_uppercase().collect();
-    capitalized.push_str(chars.as_str());
-    Key::from_name(&capitalized)
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        KEYS.iter()
+            .find(|names| names.iter().any(|item| item.eq_ignore_ascii_case(name)))
+            .map(|names| Self(names[0]))
+    }
 }

@@ -1,23 +1,24 @@
-//! GPUI 版工作区：本地媒体库 + 播放栏（迁移第一批）。
+//! GPUI 工作区：媒体库、播放列表、来源、设置与播放栏。
 //!
 //! 只读 [`UiModel`]，用户操作以 [`ViewAction`] 发回宿主；偏好改动以
 //! [`PreferencesChanged`] 在提交时发出。视图自己保存搜索/筛选/选中这类瞬时状态，
 //! 不碰音频、媒体库、网络或磁盘。
 //!
-//! 本批已迁移：顶栏单行搜索（title/artist/album，带 IME）与持久化播放快捷键。
-//! 未迁移：设置对话框、标签编辑、自动列表、电台、插件、远程源、拖拽分栏与
-//! 真实封面；相关入口要么不渲染，要么停在只读占位，不伪造行为。
 
+mod covers;
 mod glyphs;
 mod layout_edit;
 mod playlists;
+mod plugins;
 mod radio;
+mod remote;
 mod settings;
 mod settings_audio;
 mod settings_columns;
 mod settings_shortcuts;
+mod tags;
 mod text_input;
-mod theme;
+pub(crate) mod theme;
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -26,26 +27,30 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, Context, Div, ElementId, Entity, EventEmitter, FocusHandle, IntoElement,
-    KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, Pixels, Render, Role, SharedString,
-    Subscription, Window, canvas, div, px, uniform_list,
+    KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, Pixels, Render, Role, ScrollStrategy,
+    SharedString, Subscription, UniformListScrollHandle, Window, canvas, div, px, uniform_list,
 };
 
 use crate::columns::{ColumnField, layout_columns};
-use crate::format_time;
-use crate::model::{PlaybackStatus, SourceItem, UiAction, UiModel};
+use crate::model::{PlaybackStatus, RepeatView, SourceItem, UiAction, UiModel};
 use crate::prefs::{LayoutPreset, UiPreferences};
 use crate::shortcuts::{Command, KeyCombo};
+use crate::{format_time, grouped};
 
+use self::covers::CoverCache;
 use self::glyphs::{Glyph, icon};
 use self::layout_edit::{LayoutEditState, ResizeEdge};
 use self::playlists::PlaylistsState;
+use self::plugins::PluginsState;
 use self::radio::RadioState;
+use self::remote::RemoteState;
 use self::settings::SettingsState;
+use self::tags::TagsState;
 use self::text_input::{TextChanged, TextInput};
 use self::theme::{
-    BODY_FAMILY, BODY_SIZE, CAPTION_SIZE, DISPLAY_FAMILY, DISPLAY_SIZE, DISPLAY_WEIGHT,
-    HEADLINE_SIZE, LABEL_SIZE, NAV_ROW, Palette, RADIUS_FULL, RADIUS_L, RADIUS_M, SPACE_L, SPACE_M,
-    SPACE_S, SPACE_XL, SPACE_XS, TITLE_SIZE, TOP_BAR, TRACK_ROW, color,
+    BODY_SIZE, CAPTION_SIZE, DISPLAY_SIZE, HEADLINE_SIZE, LABEL_SIZE, NAV_ROW, Palette,
+    RADIUS_FULL, RADIUS_L, RADIUS_M, SPACE_L, SPACE_M, SPACE_S, SPACE_XL, SPACE_XS, TITLE_SIZE,
+    TOP_BAR, TRACK_ROW, color, ui_font,
 };
 
 /// 视图发给宿主的用户动作。
@@ -158,6 +163,10 @@ struct Focus {
     play: FocusHandle,
     next: FocusHandle,
     stop: FocusHandle,
+    shuffle: FocusHandle,
+    repeat: FocusHandle,
+    edit_tags: FocusHandle,
+    convert: FocusHandle,
     seek: FocusHandle,
     volume: FocusHandle,
 }
@@ -181,6 +190,10 @@ impl Focus {
             play: handle(),
             next: handle(),
             stop: handle(),
+            shuffle: handle(),
+            repeat: handle(),
+            edit_tags: handle(),
+            convert: handle(),
             seek: handle(),
             volume: handle(),
         }
@@ -239,6 +252,14 @@ pub struct GpuiView {
     settings: SettingsState,
     playlists: PlaylistsState,
     radio: RadioState,
+    remote: RemoteState,
+    plugins: PluginsState,
+    tags: TagsState,
+    track_scroll: UniformListScrollHandle,
+    album_scroll: UniformListScrollHandle,
+    /// 上一帧专辑网格的列数，方向键上下移动用。
+    album_cols: usize,
+    covers: CoverCache,
     layout: LayoutEditState,
     focus: Focus,
     /// 进度/音量条的窗口矩形，由 canvas 预绘制时写入，点击换算成比例。
@@ -262,13 +283,15 @@ impl GpuiView {
         let mut prefs = prefs;
         prefs.validate();
         let selected_album = model.albums.first().map(|album| album.key.clone());
-        let palette = Palette::of(prefs.is_dark());
+        let palette = Palette::of(prefs.is_dark(), prefs.high_contrast);
         let search_input = cx.new(|cx| TextInput::new("搜索曲目、专辑、艺术家", palette, cx));
         let search_sub = cx.subscribe(&search_input, |_, _, _: &TextChanged, cx| cx.notify());
         let list_revision = list_revision(&model);
         let settings = SettingsState::new(palette, cx);
         let playlists = PlaylistsState::new(palette, cx);
         let radio = RadioState::new(palette, cx);
+        let remote = RemoteState::new(palette, &model.remote, cx);
+        let tags = TagsState::new(palette, cx);
         let layout = LayoutEditState::new(&prefs, cx);
         Self {
             model,
@@ -287,6 +310,13 @@ impl GpuiView {
             settings,
             playlists,
             radio,
+            remote,
+            plugins: PluginsState::default(),
+            tags,
+            track_scroll: UniformListScrollHandle::new(),
+            album_scroll: UniformListScrollHandle::new(),
+            album_cols: 1,
+            covers: CoverCache::new(),
             layout,
             focus: Focus::new(cx),
             seek_bounds: Rc::new(Cell::new(None)),
@@ -319,7 +349,23 @@ impl GpuiView {
             // 只在静态列表变化时清理旧曲目缓存；播放 tick 不触发。
             self.playlists.retain_tracks(&self.model);
         }
+        let keep_covers: std::collections::HashSet<String> = self
+            .model
+            .albums
+            .iter()
+            .filter_map(|album| album.cover_key.clone())
+            .chain(
+                self.model
+                    .remote
+                    .albums
+                    .iter()
+                    .filter_map(|album| album.cover_art.clone()),
+            )
+            .filter(|key| self.model.covers.contains_key(key))
+            .collect();
+        self.covers.retain(&keep_covers);
         self.playlists.sync(&self.model, &self.focus.root);
+        self.remote.sync(&self.model.remote, cx);
         if self.settings.open {
             let palette = self.palette();
             self.settings
@@ -355,8 +401,14 @@ impl GpuiView {
         self.search_caches.rebuilds
     }
 
+    /// 测试用：已准备的封面 hash；用于验证 hash 复用与换/删后的释放。
+    #[doc(hidden)]
+    pub fn prepared_cover_keys_for_test(&self) -> Vec<String> {
+        self.covers.keys_for_test()
+    }
+
     fn palette(&self) -> Palette {
-        Palette::of(self.prefs.is_dark())
+        Palette::of(self.prefs.is_dark(), self.prefs.high_contrast)
     }
 
     fn emit_action(&mut self, cx: &mut Context<Self>, action: UiAction) {
@@ -382,16 +434,30 @@ impl GpuiView {
         } else {
             crate::prefs::THEME_DARK.to_owned()
         };
-        let palette = Palette::of(self.prefs.is_dark());
+        self.apply_palette(cx);
+        self.commit_prefs(cx);
+    }
+
+    pub(crate) fn toggle_high_contrast(&mut self, cx: &mut Context<Self>) {
+        self.prefs.high_contrast = !self.prefs.high_contrast;
+        self.apply_palette(cx);
+        self.commit_prefs(cx);
+    }
+
+    /// 输入框实体自己缓存配色；模态里的输入框在打开时另行同步。
+    fn apply_palette(&mut self, cx: &mut Context<Self>) {
+        let palette = self.palette();
         self.search_input
             .update(cx, |input, cx| input.set_palette(palette, cx));
         self.radio.set_palette(palette, cx);
-        self.commit_prefs(cx);
+        self.remote.set_palette(palette, cx);
+        self.plugins.set_palette(palette, cx);
+        self.settings.set_palette(palette, cx);
     }
 
     /// 查询/筛选/模型版本变化时重建可见下标；播放帧不触发。
     fn ensure_search_caches(&mut self, cx: &mut Context<Self>) {
-        let query = self.search_input.read(cx).text().to_owned();
+        let query = self.search_input.read(cx).text().trim().to_lowercase();
         let filter = self.filter;
         if !self.search_caches.dirty
             && self.search_caches.query == query
@@ -400,14 +466,14 @@ impl GpuiView {
             return;
         }
 
-        // 与旧版 `app.rs:1036–1063` 一致：专辑只匹配自身标题/艺术家。
+        // 专辑只匹配自身标题/艺术家。
         let albums = self
             .model
             .albums
             .iter()
             .enumerate()
             .filter(|(_, album)| filter.matches(&album.format))
-            .filter(|(_, album)| crate::app::matches_query(&query, &[&album.title, &album.artist]))
+            .filter(|(_, album)| crate::matches_query(&query, &[&album.title, &album.artist]))
             .map(|(index, _)| index)
             .collect();
         let tracks = self
@@ -417,7 +483,7 @@ impl GpuiView {
             .enumerate()
             .filter(|(_, track)| filter.matches(&track.format))
             .filter(|(_, track)| {
-                crate::app::matches_query(&query, &[&track.title, &track.artist, &track.album])
+                crate::matches_query(&query, &[&track.title, &track.artist, &track.album])
             })
             .map(|(index, _)| index)
             .collect();
@@ -442,10 +508,17 @@ impl GpuiView {
             || f.play.is_focused(window)
             || f.next.is_focused(window)
             || f.stop.is_focused(window)
+            || f.shuffle.is_focused(window)
+            || f.repeat.is_focused(window)
+            || f.edit_tags.is_focused(window)
+            || f.convert.is_focused(window)
             || f.nav.iter().any(|handle| handle.is_focused(window))
             || f.pills.iter().any(|handle| handle.is_focused(window))
             || f.filters.iter().any(|handle| handle.is_focused(window))
             || self.radio.button_focused(window)
+            || self.remote.button_focused(window)
+            || self.plugins.button_focused(window)
+            || self.playlists.row_focused(window)
     }
 
     fn cycle_preset(&mut self, cx: &mut Context<Self>) {
@@ -473,6 +546,17 @@ impl GpuiView {
                 }
             }
             // modal 打开时吞掉全局快捷键，输入/按钮自己的监听照常工作。
+            return;
+        }
+        if self.tags.open() {
+            if self.tags.composing(window, cx) {
+                return;
+            }
+            if event.keystroke.key == "tab" {
+                self.tag_focus_cycle(window, cx, event.keystroke.modifiers.shift);
+            } else if event.keystroke.key == "escape" && !window.default_prevented() {
+                self.close_tag_edit(cx);
+            }
             return;
         }
         if self.playlists.dialog_open() {
@@ -504,8 +588,15 @@ impl GpuiView {
         };
         // 搜索与电台字段获得焦点时都不触发全局播放/快捷键。
         let radio_focused = self.radio.input_focused(window, cx);
-        let input_focused = search_focused || radio_focused;
-        let composing = search_composing || self.radio.composing(window, cx);
+        let remote_focused = self.remote.input_focused(window, cx);
+        let input_focused = search_focused
+            || radio_focused
+            || remote_focused
+            || self.plugins.input_focused(window, cx);
+        let composing = search_composing
+            || self.radio.composing(window, cx)
+            || self.remote.composing(window, cx)
+            || self.plugins.composing(window, cx);
 
         // 组合期间所有键（含 Tab）先留给输入法，不主动移焦。
         if input_focused && composing {
@@ -537,8 +628,7 @@ impl GpuiView {
         self.handle_shortcuts(event, window, cx);
     }
 
-    /// 只处理已迁移的命令：播放/相邻曲目/聚焦搜索。设置与布局编辑尚未迁移，
-    /// 命中也不发假动作。
+    /// 全局快捷键；输入框持有焦点或模态打开时不会走到这里。
     fn handle_shortcuts(
         &mut self,
         event: &KeyDownEvent,
@@ -684,13 +774,7 @@ impl GpuiView {
                     .items_center()
                     .gap(px(SPACE_S))
                     .child(div().size(px(10.)).rounded_full().bg(color(p.primary)))
-                    .child(
-                        div()
-                            .font_family(DISPLAY_FAMILY)
-                            .font_weight(DISPLAY_WEIGHT)
-                            .text_size(px(HEADLINE_SIZE))
-                            .child("foobar-rs"),
-                    ),
+                    .child(div().text_size(px(HEADLINE_SIZE)).child("foobar-rs")),
             )
             .child(search_shell)
             .child(
@@ -947,13 +1031,7 @@ impl GpuiView {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .child(
-                        div()
-                            .font_family(BODY_FAMILY)
-                            .font_weight(DISPLAY_WEIGHT)
-                            .text_size(px(DISPLAY_SIZE))
-                            .child(view.title()),
-                    )
+                    .child(div().text_size(px(DISPLAY_SIZE)).child(view.title()))
                     .child(
                         div()
                             .text_size(px(LABEL_SIZE))
@@ -970,7 +1048,7 @@ impl GpuiView {
             )
     }
 
-    /// 来源页：当前可用的电台小节在前，来源卡片只读列出；后续 Navidrome/插件接在这里。
+    /// 来源页：电台、Navidrome、插件，最后是来源状态卡片。
     fn render_sources_view(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let p = *p;
         let sources: Vec<SourceItem> = self.model.sources.clone();
@@ -985,6 +1063,10 @@ impl GpuiView {
             .gap(px(SPACE_M))
             .pt(px(SPACE_S))
             .child(self.render_radio_section(&p, cx))
+            .child(divider(&p))
+            .child(self.render_remote_section(&p, cx))
+            .child(divider(&p))
+            .child(self.render_plugins_section(&p, cx))
             .child(divider(&p))
             .child(section_label("来源", &p));
         if sources.is_empty() {
@@ -1103,10 +1185,11 @@ impl GpuiView {
         let p = *p;
         let count = self.search_caches.albums.len();
         let available = self.content_width();
-        let cols = crate::app::grid_columns(available, 168.0, SPACE_M);
+        let cols = crate::grid_columns(available, 168.0, SPACE_M);
         let card_w = ((available - SPACE_M * (cols as f32 - 1.0)) / cols as f32).max(1.0);
         let card_h = card_w + 58.0;
         let rows = count.div_ceil(cols);
+        self.album_cols = cols;
         let rendered = Rc::clone(&self.rendered_albums);
         let current_album = self.playing_album_key();
         let status_playing = self.model.playback.status.is_playing();
@@ -1137,7 +1220,7 @@ impl GpuiView {
             .flex_1()
             .min_h_0()
             .mt(px(SPACE_S))
-            .child(grid.size_full())
+            .child(grid.size_full().track_scroll(&self.album_scroll))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1168,13 +1251,23 @@ impl GpuiView {
             }
             let index = self.search_caches.albums[position];
             rendered.set(rendered.get() + 1);
-            el = el.child(self.album_card(index, card_w, current_album, status_playing, p, cx));
+            el = el.child(self.album_card(
+                position,
+                index,
+                card_w,
+                current_album,
+                status_playing,
+                p,
+                cx,
+            ));
         }
         el
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn album_card(
         &mut self,
+        position: usize,
         index: usize,
         card_w: f32,
         current_album: Option<&str>,
@@ -1186,7 +1279,7 @@ impl GpuiView {
             return div().into_any_element();
         };
         let title = album.title.clone();
-        let subtitle = format!("{} · {}", album.artist, album.year);
+        let subtitle = album_subtitle(album);
         let format = album.format.clone();
         let selected = self.selected_album.as_deref() == Some(album.key.as_str());
         let is_current = current_album == Some(album.key.as_str());
@@ -1201,9 +1294,16 @@ impl GpuiView {
         let description = format!("{title} — {subtitle}");
         let cover_seed = index as u32;
         let cover_side = (card_w - SPACE_L).max(1.0);
+        let cover_key = album.cover_key.clone();
+        let card_focus = self.playlists.album_focus_for(&album.key.clone(), cx);
 
         div()
             .id(("album", index))
+            .track_focus(&card_focus)
+            .focus_visible(|style| style.border_2().border_color(color(p.primary)))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                this.on_album_key(position, event, window, cx);
+            }))
             .role(Role::ListItem)
             .aria_label(SharedString::from(description.clone()))
             .aria_selected(selected)
@@ -1241,16 +1341,15 @@ impl GpuiView {
                     .w_full()
                     .h(px(cover_side))
                     .rounded(px(RADIUS_M))
+                    .overflow_hidden()
                     .bg(theme::cover_base(&p, cover_seed))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .size(px(cover_side * 0.3))
-                            .rounded_full()
-                            .bg(color(theme::cover_tint(&p, cover_seed)).opacity(0.55)),
-                    )
+                    .child(self.covers.element(
+                        &self.model.covers,
+                        cover_key.as_deref(),
+                        cover_seed,
+                        cover_side,
+                        &p,
+                    ))
                     .child(
                         div()
                             .absolute()
@@ -1355,7 +1454,7 @@ impl GpuiView {
             .flex_col()
             .mt(px(SPACE_S))
             .child(header)
-            .child(list.flex_1().min_h_0())
+            .child(list.flex_1().min_h_0().track_scroll(&self.track_scroll))
     }
 
     fn track_header(&self, columns: &[crate::columns::PlacedColumn], p: &Palette) -> Div {
@@ -1398,7 +1497,8 @@ impl GpuiView {
         let no = track.no;
         let rating = track.rating;
         let duration = format_time(track.duration_secs);
-        let description = format!("{title} — {artist}，{album}，{duration}；右键可添加到播放列表");
+        let description =
+            format!("{title} — {artist}，{album}，{duration}；右键可添加到播放列表或编辑标签");
         let track_id = track.id.clone();
         let row_focus = self.playlists.track_focus_for(&track_id, cx);
         let custom: SharedString = if columns
@@ -1538,6 +1638,9 @@ impl GpuiView {
             .on_key_down(cx.listener({
                 let track_id = track_id.clone();
                 move |this, event: &KeyDownEvent, window, cx| {
+                    if this.move_track_focus(position, event, window, cx) {
+                        return;
+                    }
                     // 标准右键菜单键：聚焦曲目行时 Shift+F10 打开同一菜单。
                     if event.keystroke.key != "f10" || !event.keystroke.modifiers.shift {
                         return;
@@ -1582,9 +1685,9 @@ impl GpuiView {
         };
 
         let message = match (&path, folder_count) {
-            (Some(path), 1) => format!("扫描 {path}，更多目录与排除规则下一批接入。"),
+            (Some(path), 1) => format!("扫描 {path}；更多目录与排除规则在设置里。"),
             (Some(path), count) => {
-                format!("共 {count} 个目录，从 {path} 开始；目录规则下一批接入。")
+                format!("共 {count} 个目录，从 {path} 开始。")
             }
             _ => "添加一个音乐目录，然后扫描全部。".to_owned(),
         };
@@ -1673,6 +1776,10 @@ impl GpuiView {
             .map(|track| format!("当前曲目：{}", track.title))
             .unwrap_or_else(|| "当前曲目：未在播放".to_owned());
 
+        let edit_target = self.playing_track().map(|track| track.id.clone());
+        let convert_target = album.map(|album| album.key.clone());
+        let up_next = &self.model.playback.up_next;
+
         let mut body = div().flex().flex_col().gap(px(SPACE_S));
         if let Some(album) = album {
             let cover_side = (width - SPACE_L * 2.0 - SPACE_S).clamp(1.0, 224.0);
@@ -1682,22 +1789,23 @@ impl GpuiView {
                 .iter()
                 .position(|candidate| candidate.key == album.key)
                 .unwrap_or(0) as u32;
+            let cover_key = album.cover_key.clone();
             body = body
                 .child(
                     div().w_full().flex().justify_center().child(
                         div()
+                            .relative()
                             .size(px(cover_side))
                             .rounded(px(RADIUS_M))
+                            .overflow_hidden()
                             .bg(theme::cover_base(p, index))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .size(px(cover_side * 0.3))
-                                    .rounded_full()
-                                    .bg(color(theme::cover_tint(p, index)).opacity(0.55)),
-                            ),
+                            .child(self.covers.element(
+                                &self.model.covers,
+                                cover_key.as_deref(),
+                                index,
+                                cover_side,
+                                p,
+                            )),
                     ),
                 )
                 .child(
@@ -1712,13 +1820,17 @@ impl GpuiView {
                         .text_size(px(LABEL_SIZE))
                         .text_color(color(p.on_surface_variant))
                         .truncate()
-                        .child(format!("{} · {}", album.artist, album.year)),
+                        .child(album_subtitle(album)),
                 )
                 .child(divider(p))
                 .child(section_label("属性", p))
                 .child(property("专辑", &album.title, p))
                 .child(property("艺术家", &album.artist, p))
-                .child(property("年份", &album.year.to_string(), p))
+                .child(property(
+                    "年份",
+                    &known_year(album).unwrap_or_else(|| "—".to_owned()),
+                    p,
+                ))
                 .child(property("曲目数", &album.track_count.to_string(), p))
                 .child(property("格式", &album.format, p))
                 .child(property(
@@ -1736,6 +1848,63 @@ impl GpuiView {
                         .child("扫描音乐文件夹后，这里会显示专辑属性。"),
                 );
         }
+        let button =
+            |id,
+             label,
+             target: Option<String>,
+             focus,
+             action: fn(&mut Self, &str, &mut Window, &mut Context<Self>)| {
+                playlists::action_button(
+                    id,
+                    label,
+                    target.is_some(),
+                    focus,
+                    p,
+                    cx,
+                    move |this, window, cx| {
+                        if let Some(target) = &target {
+                            action(this, target, window, cx);
+                        }
+                    },
+                )
+            };
+        body = body.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(SPACE_S))
+                .child(button(
+                    "convert-album",
+                    "转换专辑…",
+                    convert_target,
+                    &self.focus.convert,
+                    |this, key, _, cx| this.emit_action(cx, UiAction::ConvertAlbum(key.to_owned())),
+                ))
+                .child(button(
+                    "edit-tags",
+                    "编辑当前曲目标签",
+                    edit_target,
+                    &self.focus.edit_tags,
+                    |this, id, window, cx| this.open_tag_edit(id, window, cx),
+                )),
+        );
+        if !up_next.is_empty() {
+            body = body
+                .child(divider(p))
+                .child(section_label("接下来播放", p))
+                .children(up_next.iter().enumerate().map(|(index, item)| {
+                    div()
+                        .debug_selector(move || format!("up-next-{index}"))
+                        .child(div().truncate().child(item.title.clone()))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(CAPTION_SIZE))
+                                .text_color(color(p.on_surface_variant))
+                                .child(item.artist.clone()),
+                        )
+                }));
+        }
         if let Some(status) = self
             .model
             .status
@@ -1744,6 +1913,10 @@ impl GpuiView {
         {
             body = body.child(
                 div()
+                    .id("inspector-status")
+                    // 读屏的 live region：操作结果变化时主动播报。
+                    .role(Role::Status)
+                    .aria_label(SharedString::from(status.to_owned()))
                     .mt(px(SPACE_S))
                     .text_size(px(CAPTION_SIZE))
                     .text_color(color(p.on_surface_variant))
@@ -1758,7 +1931,6 @@ impl GpuiView {
                 .child(caption),
         );
 
-        let _ = cx;
         div()
             .id("inspector")
             .debug_selector(|| "inspector".into())
@@ -1828,6 +2000,13 @@ impl GpuiView {
             PlaybackStatus::Stopped => "已停止",
         };
         let volume = playback.volume.clamp(0.0, 1.0);
+        let shuffle = playback.shuffle;
+        let (repeat_glyph, repeat_label) = match playback.repeat {
+            RepeatView::Off => (Glyph::Repeat, "循环：关"),
+            RepeatView::All => (Glyph::Repeat, "循环：全部"),
+            RepeatView::One => (Glyph::RepeatOne, "循环：单曲"),
+        };
+        let repeating = playback.repeat != RepeatView::Off;
         let compact = height < 104.0;
         let cover_side = (height - SPACE_S - SPACE_L * 1.5).clamp(40.0, 56.0);
         let pad_y = if compact { 2.0 } else { SPACE_M };
@@ -1838,6 +2017,18 @@ impl GpuiView {
             .iter()
             .position(|track| Some(&track.id) == playback.track_id.as_ref())
             .unwrap_or(0) as u32;
+        // 经 曲目→专辑 取真实封面。
+        let cover_key = playback
+            .track_id
+            .as_ref()
+            .and_then(|id| self.model.tracks.iter().find(|track| &track.id == id))
+            .and_then(|track| {
+                self.model
+                    .albums
+                    .iter()
+                    .find(|album| album.key == track.album_key)
+            })
+            .and_then(|album| album.cover_key.clone());
         let seek_bounds = Rc::clone(&self.seek_bounds);
         let volume_bounds = Rc::clone(&self.volume_bounds);
 
@@ -1931,20 +2122,19 @@ impl GpuiView {
                             .gap(px(SPACE_M))
                             .child(
                                 div()
+                                    .relative()
                                     .size(px(cover_side))
                                     .flex_none()
                                     .rounded(px(RADIUS_M))
+                                    .overflow_hidden()
                                     .bg(theme::cover_base(p, cover_seed))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        div()
-                                            .size(px(cover_side * 0.3))
-                                            .rounded_full()
-                                            .bg(color(theme::cover_tint(p, cover_seed))
-                                                .opacity(0.55)),
-                                    ),
+                                    .child(self.covers.element(
+                                        &self.model.covers,
+                                        cover_key.as_deref(),
+                                        cover_seed,
+                                        cover_side,
+                                        p,
+                                    )),
                             )
                             .child(
                                 div()
@@ -1985,6 +2175,20 @@ impl GpuiView {
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_S))
+                                    .child(mode_button(
+                                        "shuffle",
+                                        Glyph::Shuffle,
+                                        if shuffle {
+                                            "随机播放：开"
+                                        } else {
+                                            "随机播放：关"
+                                        },
+                                        shuffle,
+                                        &self.focus.shuffle,
+                                        p,
+                                        cx,
+                                        UiAction::ToggleShuffle,
+                                    ))
                                     .child(icon_button(
                                         "prev",
                                         "prev",
@@ -2029,6 +2233,16 @@ impl GpuiView {
                                         p,
                                         cx,
                                         |this, _window, cx| this.emit_action(cx, UiAction::Stop),
+                                    ))
+                                    .child(mode_button(
+                                        "repeat",
+                                        repeat_glyph,
+                                        repeat_label,
+                                        repeating,
+                                        &self.focus.repeat,
+                                        p,
+                                        cx,
+                                        UiAction::CycleRepeat,
                                     )),
                             )
                             .child(
@@ -2110,9 +2324,10 @@ fn install_fonts(cx: &mut Context<GpuiView>) {
     if cx.has_global::<FontsInstalled>() {
         return;
     }
-    const NOTO_SANS_SC: &[u8] = include_bytes!("../../../../assets/fonts/NotoSansSC-Regular.ttf");
-    const SPACE_GROTESK: &[u8] = include_bytes!("../../../../assets/fonts/SpaceGrotesk-Medium.ttf");
-    let fonts = vec![Cow::Borrowed(NOTO_SANS_SC), Cow::Borrowed(SPACE_GROTESK)];
+    const NOTO_SANS: &[u8] = include_bytes!("../../../../assets/fonts/NotoSans-Regular.ttf");
+    const NOTO_SANS_CJK_SC: &[u8] =
+        include_bytes!("../../../../assets/fonts/NotoSansCJKsc-Regular.otf");
+    let fonts = vec![Cow::Borrowed(NOTO_SANS), Cow::Borrowed(NOTO_SANS_CJK_SC)];
     if cx.text_system().add_fonts(fonts).is_ok() {
         cx.set_global(FontsInstalled);
     }
@@ -2156,12 +2371,14 @@ impl Render for GpuiView {
             .flex_col()
             .bg(color(p.surface))
             .text_color(color(p.on_surface))
-            .font_family(BODY_FAMILY)
+            .font(ui_font())
             .text_size(px(BODY_SIZE));
 
         if self.settings.open {
             // modal 期间不挂载背景交互树：背景不会进入键盘/AccessKit 焦点与动作。
             root = root.child(self.render_settings(window, &p, cx));
+        } else if self.tags.open() {
+            root = root.child(self.render_tag_dialog(window, &p, cx));
         } else if self.playlists.dialog_open() {
             // 同一模态语义：只挂载对话框，Esc/Tab/IME 由根键盘处理。
             root = root.child(self.render_auto_dialog(window, &p, cx));
@@ -2184,7 +2401,146 @@ impl Render for GpuiView {
     }
 }
 
+// ---------------------------------------------------------------- 键盘导航
+
+/// 一次可视翻页大约跨过的行数；列表高度随窗口变化，取固定值即可。
+const PAGE_ROWS: usize = 10;
+
+/// 方向键对应的目标下标；不是导航键返回 `None`。
+fn navigation_target(key: &str, position: usize, count: usize, columns: usize) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    Some(match key {
+        "up" => position.checked_sub(columns).unwrap_or(position),
+        "down" if position + columns <= last => position + columns,
+        "down" => position,
+        "left" if columns > 1 => position.saturating_sub(1),
+        "right" if columns > 1 => (position + 1).min(last),
+        "home" => 0,
+        "end" => last,
+        "pageup" => position.saturating_sub(PAGE_ROWS * columns),
+        "pagedown" => (position + PAGE_ROWS * columns).min(last),
+        _ => return None,
+    })
+}
+
+/// 模态内 Tab 循环；焦点不在列表里时从头（或尾）开始。
+pub(crate) fn cycle_focus(
+    order: &[FocusHandle],
+    window: &mut Window,
+    cx: &mut Context<GpuiView>,
+    backward: bool,
+) {
+    let current = window
+        .focused(cx)
+        .and_then(|handle| order.iter().position(|item| *item == handle));
+    let len = order.len();
+    let next = match (current, backward) {
+        (Some(index), true) => (index + len - 1) % len,
+        (Some(index), false) => (index + 1) % len,
+        (None, true) => len - 1,
+        (None, false) => 0,
+    };
+    window.focus(&order[next], cx);
+    cx.notify();
+}
+
+impl GpuiView {
+    /// 曲目行的上下/Home/End/翻页；处理了就返回 true。
+    fn move_track_focus(
+        &mut self,
+        position: usize,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if event.keystroke.modifiers.modified() {
+            return false;
+        }
+        let count = self.search_caches.tracks.len();
+        let Some(target) = navigation_target(&event.keystroke.key, position, count, 1) else {
+            return false;
+        };
+        let index = self.search_caches.tracks[target];
+        let Some(id) = self.model.tracks.get(index).map(|track| track.id.clone()) else {
+            return false;
+        };
+        let handle = self.playlists.track_focus_for(&id, cx);
+        self.track_scroll
+            .scroll_to_item(target, ScrollStrategy::Nearest);
+        window.focus(&handle, cx);
+        window.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    fn on_album_key(
+        &mut self,
+        position: usize,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        let (count, cols) = (self.search_caches.albums.len(), self.album_cols);
+        let Some(target) = navigation_target(&event.keystroke.key, position, count, cols) else {
+            return;
+        };
+        let index = self.search_caches.albums[target];
+        let Some(key) = self.model.albums.get(index).map(|album| album.key.clone()) else {
+            return;
+        };
+        let handle = self.playlists.album_focus_for(&key, cx);
+        self.selected_album = Some(key);
+        self.album_scroll
+            .scroll_to_item(target / cols, ScrollStrategy::Nearest);
+        window.focus(&handle, cx);
+        window.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
+    }
+}
+
 // ---------------------------------------------------------------- 小部件
+
+/// 随机/循环这类带开关状态的播放栏按钮。
+#[allow(clippy::too_many_arguments)]
+fn mode_button(
+    id: &'static str,
+    glyph: Glyph,
+    label: &'static str,
+    active: bool,
+    focus: &FocusHandle,
+    p: &Palette,
+    cx: &Context<GpuiView>,
+    action: UiAction,
+) -> impl IntoElement {
+    let tint = if active {
+        p.primary
+    } else {
+        p.on_surface_variant
+    };
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .track_focus(focus)
+        .role(Role::Button)
+        .aria_label(label)
+        .aria_selected(active)
+        .size(px(36.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .cursor_pointer()
+        .when(active, |el| el.bg(color(p.surface_container_high)))
+        .hover(|style| style.bg(color(p.surface_container_high)))
+        .focus_visible(|style| style.border_2().border_color(color(p.primary)))
+        .on_click(cx.listener(move |this, _, _, cx| this.emit_action(cx, action.clone())))
+        .child(icon(glyph, 18.0, color(tint)))
+}
 
 fn section_label(text: &'static str, p: &Palette) -> Div {
     div()
@@ -2226,7 +2582,7 @@ fn property(key: &'static str, value: &str, p: &Palette) -> Div {
         )
 }
 
-/// 只读来源卡片：不提供连接/搜索入口，避免伪造未迁移的功能。
+/// 只读来源状态卡片。
 fn source_card(source: &SourceItem, p: &Palette) -> AnyElement {
     let debug = format!("source-{}", source.id);
     let debug_id = debug.clone();
@@ -2638,14 +2994,14 @@ fn is_plain_activation_key(combo: KeyCombo) -> bool {
     matches!(combo.key.name(), "Space" | "Enter") && !combo.ctrl && !combo.shift && !combo.alt
 }
 
-fn grouped(value: usize) -> String {
-    let digits = value.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, ch) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
+/// 模型用 0 表示没有年份标签。
+fn known_year(album: &crate::AlbumItem) -> Option<String> {
+    (album.year != 0).then(|| album.year.to_string())
+}
+
+fn album_subtitle(album: &crate::AlbumItem) -> String {
+    match known_year(album) {
+        Some(year) => format!("{} · {year}", album.artist),
+        None => album.artist.clone(),
     }
-    out
 }

@@ -185,7 +185,7 @@ impl GpuiView {
                     .text_size(px(CAPTION_SIZE))
                     .text_color(color(p.on_surface_variant))
                     .child(
-                        "添加 HTTP(S) 音频流地址；支持 MP3/AAC/OGG/FLAC 等单流，不支持 HLS/PLS 与 seek。",
+                        "添加 HTTP(S) 音频流地址；支持 MP3/AAC/OGG/FLAC 等单流及 PLS/M3U 列表，不支持 HLS 与 seek。",
                     ),
             );
         }

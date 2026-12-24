@@ -7,7 +7,8 @@ use std::{
 
 use fb_core::TrackId;
 use fb_library::{
-    Error, Library, ScanOptions, TagEdit, TrackRecord, scan_dir, scan_dir_with_options,
+    Error, Library, ScanOptions, TagEdit, TrackRecord, scan_dir, scan_dir_incremental,
+    scan_dir_with_options,
 };
 
 /// Minimal 16-bit mono PCM WAV, matching the M0 audio test fixture.
@@ -1185,4 +1186,73 @@ fn tag_update_failures_leave_the_database_unchanged() {
     assert_eq!(library.snapshot().unwrap().tracks[0].title, "Locked");
     assert_eq!(fs::read(&locked_path).unwrap(), locked_before);
     assert!(!root.join("locked.wav.bak").exists());
+}
+
+#[test]
+fn incremental_scan_reuses_unchanged_files_and_rereads_changed_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let music = dir.path().join("music");
+    write_wav(&music.join("a.wav"), 1);
+    write_wav(&music.join("b.wav"), 1);
+    let options = ScanOptions::default();
+    let mut known: std::collections::HashMap<_, _> = scan_dir(&music)
+        .tracks
+        .into_iter()
+        .map(|track| (track.path.clone(), track))
+        .collect();
+    // A marker that can only survive if the file is not read again.
+    for track in known.values_mut() {
+        track.title = "cached".to_owned();
+    }
+    write_wav(&music.join("b.wav"), 2);
+    write_wav(&music.join("c.wav"), 1);
+
+    let report = scan_dir_incremental(&music, &options, &known);
+    let titles: Vec<_> = report.tracks.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(titles, ["cached", "b", "c"]);
+    assert_eq!(report.tracks[1].duration, Some(Duration::from_secs(2)));
+
+    // A folder image added later still reaches the unchanged track.
+    fs::write(music.join("cover.jpg"), b"\xff\xd8jpeg").unwrap();
+    let report = scan_dir_incremental(&music, &options, &known);
+    assert_eq!(report.tracks[0].title, "cached");
+    assert!(report.tracks[0].cover_hash.is_some());
+    assert_eq!(report.covers.len(), 1);
+
+    // Without a stored timestamp nothing is reused.
+    for track in known.values_mut() {
+        track.modified = None;
+    }
+    let report = scan_dir_incremental(&music, &options, &known);
+    assert_eq!(report.tracks[0].title, "a");
+}
+
+#[test]
+fn nested_roots_keep_each_track_once_in_either_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let outer = dir.path().join("music");
+    let inner = outer.join("live");
+    write_wav(&outer.join("a.wav"), 1);
+    write_wav(&inner.join("b.wav"), 1);
+
+    for order in [[&outer, &inner], [&inner, &outer]] {
+        let mut library = Library::open(dir.path().join("library.sqlite")).unwrap();
+        for _ in 0..2 {
+            for root in order {
+                library
+                    .replace_folder(root, &scan_dir(root).tracks)
+                    .unwrap();
+            }
+            library
+                .prune_folders(&[outer.clone(), inner.clone()])
+                .unwrap();
+            assert_eq!(library.snapshot().unwrap().tracks.len(), 2);
+        }
+        // Dropping the inner root and rescanning the outer one keeps both.
+        library
+            .replace_folder(&outer, &scan_dir(&outer).tracks)
+            .unwrap();
+        library.prune_folders(std::slice::from_ref(&outer)).unwrap();
+        assert_eq!(library.snapshot().unwrap().tracks.len(), 2);
+    }
 }

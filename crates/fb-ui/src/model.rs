@@ -9,6 +9,33 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// 框架无关的封面位图：RGBA8、未预乘、行优先。
+///
+/// 构造时校验 `width * height * 4`，坏数据直接拒绝而不是留下非法 shape。
+/// 宿主以 `Arc<CoverImage>` 共享，界面只在真正需要纹理时再转成自己的图像类型。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoverImage {
+    size: [usize; 2],
+    pixels: Vec<u8>,
+}
+
+impl CoverImage {
+    /// 尺寸与像素数必须严格匹配；溢出或长度不符返回 `None`。
+    pub fn new(size: [usize; 2], pixels: Vec<u8>) -> Option<Self> {
+        let expected = size[0].checked_mul(size[1])?.checked_mul(4)?;
+        (pixels.len() == expected).then_some(Self { size, pixels })
+    }
+
+    pub fn size(&self) -> [usize; 2] {
+        self.size
+    }
+
+    /// 行优先 RGBA8 未预乘像素；长度恒为 `width * height * 4`。
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+}
+
 /// 专辑卡片数据。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlbumItem {
@@ -191,19 +218,19 @@ pub struct SourceItem {
 }
 
 /// 远程（Navidrome / OpenSubsonic）专辑。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct RemoteAlbumItem {
     pub id: String,
     pub name: String,
     pub artist: String,
     pub year: Option<u16>,
     pub song_count: usize,
-    /// 封面引用（M2a 只透传，界面仍用生成式封面）。
+    /// 服务器封面 id；宿主取到图片后以它为键放进 [`UiModel::covers`]。
     pub cover_art: Option<String>,
 }
 
 /// 远程曲目。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct RemoteTrackItem {
     pub id: String,
     pub title: String,
@@ -246,6 +273,22 @@ impl PlaybackStatus {
     }
 }
 
+/// 循环模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepeatView {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+/// 检查器“接下来播放”里的一行，来自真实队列。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpNextItem {
+    pub title: String,
+    pub artist: String,
+}
+
 /// 播放栏展示的播放状态。
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaybackView {
@@ -258,6 +301,9 @@ pub struct PlaybackView {
     pub duration_secs: f32,
     /// 0.0–1.0。
     pub volume: f32,
+    pub repeat: RepeatView,
+    pub shuffle: bool,
+    pub up_next: Vec<UpNextItem>,
 }
 
 impl Default for PlaybackView {
@@ -271,6 +317,9 @@ impl Default for PlaybackView {
             position_secs: 0.0,
             duration_secs: 0.0,
             volume: 0.7,
+            repeat: RepeatView::Off,
+            shuffle: false,
+            up_next: Vec::new(),
         }
     }
 }
@@ -321,7 +370,7 @@ pub struct UiModel {
     /// 插件远程源最近一次浏览结果。
     pub plugin_source_results: Vec<PluginSourceResultItem>,
     /// 封面图片，键与 [`AlbumItem::cover_key`] 对应。
-    pub covers: HashMap<String, Arc<egui::ColorImage>>,
+    pub covers: HashMap<String, Arc<CoverImage>>,
     /// 已配置的音乐目录；扫描时逐个应用递归/排除规则。
     pub library_folders: Vec<LibraryFolder>,
     /// 显示用的首个路径，宿主会与 `library_folders` 同步。
@@ -411,6 +460,16 @@ impl UiModel {
             position_secs: current.map_or(0.0, |track| track.duration_secs as f32 * 0.32),
             duration_secs: current.map_or(0.0, |track| track.duration_secs as f32),
             volume: 0.7,
+            up_next: tracks
+                .iter()
+                .skip(2)
+                .take(3)
+                .map(|track| UpNextItem {
+                    title: track.title.clone(),
+                    artist: track.artist.clone(),
+                })
+                .collect(),
+            ..PlaybackView::default()
         };
 
         Self {
@@ -481,6 +540,9 @@ pub enum UiAction {
     Seek(f32),
     /// 音量，0.0–1.0。
     SetVolume(f32),
+    /// 关 → 全部循环 → 单曲循环 → 关。
+    CycleRepeat,
+    ToggleShuffle,
     CreatePlaylist,
     SelectPlaylist(i64),
     AddTrackToPlaylist {
@@ -493,6 +555,8 @@ pub enum UiAction {
         username: String,
         password: String,
         api_key: String,
+        /// 连接成功后把凭据存入系统钥匙串，下次启动自动连接。
+        remember: bool,
     },
     DisconnectRemote,
     RemoteSearch(String),
@@ -557,6 +621,8 @@ pub enum UiAction {
     RunPluginSource {
         plugin: String,
         source: String,
+        /// 搜索词；空串表示列出默认内容。
+        query: String,
     },
     /// 播放插件远程源结果里的第 `index` 条曲目。
     PlayPluginSourceTrack {

@@ -38,7 +38,9 @@ if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
 New-Item -ItemType Directory -Force $Stage | Out-Null
 Copy-Item target\release\fb-app.exe $Stage
-Copy-Item README.md, LICENSE $Stage
+Copy-Item README.md, LICENSE, THIRD_PARTY.md $Stage
+New-Item -ItemType Directory -Force (Join-Path $Stage 'assets\fonts') | Out-Null
+Copy-Item assets\fonts\OFL-*.txt (Join-Path $Stage 'assets\fonts')
 if (Test-Path assets\icons) {
     New-Item -ItemType Directory -Force (Join-Path $Stage 'assets\icons') | Out-Null
     Copy-Item assets\icons\* (Join-Path $Stage 'assets\icons')
