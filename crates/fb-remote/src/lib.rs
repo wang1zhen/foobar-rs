@@ -15,12 +15,14 @@
 
 mod auth;
 mod client;
+mod download;
 mod error;
 mod model;
 mod worker;
 
 pub use auth::{Auth, NavidromeConfig};
-pub use client::{part_path, NavidromeClient, StreamOptions, StreamProbe, StreamUrl};
+pub use client::{NavidromeClient, StreamOptions, StreamProbe, StreamUrl};
+pub use download::{part_info_path, part_path};
 pub use error::{code_description, Error, Result, SubsonicError};
 pub use model::{
     Album, AlbumDetail, AlbumList2, AlbumWithSongs, Artist, Extensions, OpenSubsonicExtension,

@@ -56,6 +56,8 @@ pub(crate) struct Voice {
     duration: Option<Duration>,
     opened: bool,
     announced: bool,
+    /// Took over from another track, so it is announced as `Advanced`.
+    follows: bool,
     failure: Option<String>,
 }
 
@@ -73,12 +75,22 @@ impl Voice {
             duration: None,
             opened: false,
             announced: false,
+            follows: false,
             failure: None,
         }
     }
 
     fn position(&self) -> Duration {
         self.base + self.played
+    }
+
+    fn announcement(&self) -> DeckEvent {
+        let (token, duration) = (self.token, self.duration);
+        if self.follows {
+            DeckEvent::Advanced { token, duration }
+        } else {
+            DeckEvent::Started { token, duration }
+        }
     }
 
     /// Makes unplayed samples available if they are decoded.
@@ -251,16 +263,14 @@ impl Deck {
         std::mem::take(&mut self.events)
     }
 
+    /// Reports the current track once its duration is known.
     fn announce(&mut self) {
         if let Some(voice) = &mut self.current
             && voice.opened
             && !voice.announced
         {
             voice.announced = true;
-            self.events.push(DeckEvent::Started {
-                token: voice.token,
-                duration: voice.duration,
-            });
+            self.events.push(voice.announcement());
         }
     }
 
@@ -269,6 +279,10 @@ impl Deck {
         let Some(voice) = self.current.take() else {
             return;
         };
+        if voice.follows && !voice.announced {
+            // The listener must know which track the next event is about.
+            self.events.push(voice.announcement());
+        }
         if let Some(message) = voice.failure {
             self.next = None;
             self.events.push(DeckEvent::Failed {
@@ -283,12 +297,9 @@ impl Deck {
             return;
         };
         let _ = next.fill();
-        next.announced = true;
-        self.events.push(DeckEvent::Advanced {
-            token: next.token,
-            duration: next.duration,
-        });
+        next.follows = true;
         self.current = Some(next);
+        self.announce();
     }
 
     /// Fills `out`, padding with silence when there is nothing to play.
@@ -603,6 +614,35 @@ mod tests {
             DeckEvent::Advanced { duration: Some(duration), .. }
                 if duration.abs_diff(Duration::from_secs(3) - cut) < Duration::from_millis(1)
         )));
+    }
+
+    #[test]
+    fn a_queued_file_that_fails_is_announced_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        std::fs::write(&path, wav(RATE, &ramp(0..1_000))).unwrap();
+        let mut deck = deck();
+        deck.play(voice(1, &path, None));
+        deck.set_next(Some(voice(2, Path::new("/nonexistent.wav"), None)));
+        play_out(&mut deck);
+        let events = deck.take_events();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    DeckEvent::Started { .. },
+                    DeckEvent::Advanced {
+                        token: PlaybackToken(2),
+                        duration: None
+                    },
+                    DeckEvent::Failed {
+                        token: PlaybackToken(2),
+                        ..
+                    },
+                ]
+            ),
+            "{events:?}"
+        );
     }
 
     #[test]

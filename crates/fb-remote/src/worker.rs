@@ -215,7 +215,7 @@ async fn worker_loop(mut commands: UnboundedReceiver<RemoteCommand>, events: Sen
         let event = match command {
             RemoteCommand::Connect { session, url, auth } => {
                 let operation = RemoteOperation::Connect;
-                downloads.abort_all();
+                downloads.shutdown().await;
                 covers.abort_all();
                 match connect(&url, auth).await {
                     Ok((connected, server, extensions)) => {
@@ -328,7 +328,8 @@ async fn worker_loop(mut commands: UnboundedReceiver<RemoteCommand>, events: Sen
                 }
             }
             RemoteCommand::CancelDownloads => {
-                downloads.abort_all();
+                // Wait: the next download may continue the same temporary file.
+                downloads.shutdown().await;
                 continue;
             }
             RemoteCommand::CoverArt { session, id } => {
@@ -373,7 +374,7 @@ async fn worker_loop(mut commands: UnboundedReceiver<RemoteCommand>, events: Sen
             }
             RemoteCommand::Disconnect => {
                 client = None;
-                downloads.abort_all();
+                downloads.shutdown().await;
                 covers.abort_all();
                 continue;
             }

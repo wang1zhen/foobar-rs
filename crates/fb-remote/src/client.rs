@@ -1,14 +1,12 @@
 //! HTTP client: request signing, endpoints, and binary response checking.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::path::Path;
 
 use fb_core::Transfer;
 use reqwest::{Client, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
 use url::Url;
 
 use crate::auth::{auth_pairs, redacted_url, NavidromeConfig, API_VERSION, CLIENT_NAME};
@@ -18,8 +16,6 @@ use crate::model::{
     Search3Response, SearchQuery, SearchResult3, ServerInfo,
 };
 
-/// Maximum time without any response data before a download is aborted.
-const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Larger cover responses are rejected.
 const MAX_COVER_BYTES: usize = 10 * 1024 * 1024;
 
@@ -218,14 +214,14 @@ impl NavidromeClient {
     /// Downloads one track to `dest` through the authenticated stream endpoint.
     ///
     /// Markup responses are rejected even when the server labels them as audio.
-    /// Data goes to `<dest>.part` and is renamed on success; every error removes
-    /// the temporary file. The download client has a connect timeout and no
-    /// overall timeout, but aborts when no data arrives for 30 seconds. Returns
-    /// the number of bytes written.
+    /// Data goes to `<dest>.part` and is renamed on success. The download client
+    /// has a connect timeout and no overall timeout, but reconnects when no data
+    /// arrives for 30 seconds. Returns the size of the file.
     ///
-    /// `progress` tracks the bytes flushed to [`part_path`], so a player can read
-    /// the file while it grows. Dropping the future cancels the download: the
-    /// temporary file is removed and `progress` reports failure.
+    /// `progress` tracks the bytes flushed to [`crate::part_path`], so a player can read
+    /// the file while it grows. A dropped connection is continued where it broke.
+    /// Dropping the future cancels the download and `progress` reports failure;
+    /// the temporary file is kept if a later call can continue it.
     pub async fn download(
         &self,
         id: &str,
@@ -233,37 +229,8 @@ impl NavidromeClient {
         dest: &Path,
         progress: &Transfer,
     ) -> Result<u64> {
-        let mut part = PartFile {
-            path: part_path(dest),
-            progress,
-            created: false,
-        };
-        let request = self
-            .download_http
-            .get(self.stream_url(id, options).into_url());
-        let mut response = tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, request.send())
-            .await
-            .map_err(|_| download_timeout())??;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(Error::HttpStatus(status.as_u16()));
-        }
-
-        let content_type = header(response.headers(), "content-type");
-        let prefix = read_prefix_idle(&mut response, 8192).await?;
-        check_download_content(content_type.as_deref(), &prefix)?;
-
-        if let Some(parent) = dest.parent().filter(|path| !path.as_os_str().is_empty()) {
-            tokio::fs::create_dir_all(parent).await.map_err(io_error)?;
-        }
-        part.created = true;
-        let bytes = write_body(response, &prefix, &part.path, progress).await?;
-        tokio::fs::rename(&part.path, dest)
-            .await
-            .map_err(io_error)?;
-        progress.finish(true);
-        part.created = false;
-        Ok(bytes)
+        let url = || self.stream_url(id, options).into_url();
+        crate::download::run(&self.download_http, url, dest, progress).await
     }
 
     /// Fetches a cover scaled by the server to at most `size` pixels.
@@ -338,28 +305,6 @@ impl NavidromeClient {
     }
 }
 
-/// Temporary file used by [`NavidromeClient::download`] for `dest`.
-pub fn part_path(dest: &Path) -> PathBuf {
-    dest.with_extension("part")
-}
-
-/// Cleans up after failed and cancelled downloads.
-struct PartFile<'a> {
-    path: PathBuf,
-    progress: &'a Transfer,
-    created: bool,
-}
-
-impl Drop for PartFile<'_> {
-    fn drop(&mut self) {
-        // No effect after a successful `finish(true)`.
-        self.progress.finish(false);
-        if self.created {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
 fn random_salt() -> String {
     use std::fmt::Write as _;
 
@@ -414,62 +359,6 @@ async fn read_prefix(response: &mut reqwest::Response, limit: usize) -> Result<V
     Ok(body)
 }
 
-async fn read_prefix_idle(response: &mut reqwest::Response, limit: usize) -> Result<Vec<u8>> {
-    let mut body = Vec::new();
-    while body.len() < limit {
-        let chunk = tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, response.chunk())
-            .await
-            .map_err(|_| download_timeout())??;
-        match chunk {
-            Some(chunk) => body.extend_from_slice(&chunk),
-            None => break,
-        }
-    }
-    Ok(body)
-}
-
-async fn write_body(
-    response: reqwest::Response,
-    prefix: &[u8],
-    part: &Path,
-    progress: &Transfer,
-) -> Result<u64> {
-    let mut response = response;
-    let mut file = tokio::fs::File::create(part).await.map_err(io_error)?;
-    let mut bytes = 0u64;
-    if !prefix.is_empty() {
-        file.write_all(prefix).await.map_err(io_error)?;
-        file.flush().await.map_err(io_error)?;
-        bytes += prefix.len() as u64;
-        progress.advance(prefix.len() as u64);
-    }
-    loop {
-        let chunk = tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, response.chunk())
-            .await
-            .map_err(|_| download_timeout())??;
-        let Some(chunk) = chunk else {
-            break;
-        };
-        file.write_all(&chunk).await.map_err(io_error)?;
-        // Only flushed bytes are visible to a concurrent reader.
-        file.flush().await.map_err(io_error)?;
-        bytes += chunk.len() as u64;
-        progress.advance(chunk.len() as u64);
-    }
-    Ok(bytes)
-}
-
-fn download_timeout() -> Error {
-    Error::Timeout(format!(
-        "download idle timeout ({}s without data)",
-        DOWNLOAD_IDLE_TIMEOUT.as_secs()
-    ))
-}
-
-fn io_error(error: std::io::Error) -> Error {
-    Error::Io(error.to_string())
-}
-
 fn is_audio_content_type(content_type: Option<&str>) -> bool {
     let Some(content_type) = content_type else {
         return false;
@@ -514,7 +403,7 @@ fn markup_kind(body: &[u8]) -> Option<&'static str> {
 
 /// Download-specific validation: markup is rejected even when the server labels
 /// it as audio. Otherwise the shared binary rules apply.
-fn check_download_content(content_type: Option<&str>, body: &[u8]) -> Result<()> {
+pub(crate) fn check_download_content(content_type: Option<&str>, body: &[u8]) -> Result<()> {
     if let Some(kind) = markup_kind(body) {
         if let Some(error) = parse_subsonic_error(body) {
             return Err(error.into());
