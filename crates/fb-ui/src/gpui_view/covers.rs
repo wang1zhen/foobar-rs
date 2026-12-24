@@ -1,14 +1,17 @@
 //! 真实封面的一次性 GPUI 转换与按内容 hash 的呈现缓存。
 //!
 //! `UiModel.covers` 给的是行优先 RGBA8；这里在首次显示时转成 GPUI 需要的
-//! BGRA `RenderImage`（经 PAM 交给 GPUI 解码），按 hash 缓存。模型换 hash/删除
-//! 后由 `retain` 释放旧图，不做 LRU 或持久化。
+//! BGRA `RenderImage`（经 PAM 交给 GPUI 解码），按 hash 缓存。界面只报告正在显示
+//! 哪些封面，由宿主决定 `UiModel.covers` 里保留多少；宿主拿走之后由 `retain`
+//! 释放对应的渲染图和显存纹理。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Image, ImageFormat, ObjectFit, RenderImage, SvgRenderer, div, img, px};
+use gpui::{
+    AnyElement, App, Image, ImageFormat, ObjectFit, RenderImage, SvgRenderer, Window, div, img, px,
+};
 
 use crate::model::CoverImage;
 
@@ -18,6 +21,10 @@ pub(crate) struct CoverCache {
     images: HashMap<String, Arc<RenderImage>>,
     /// 坏图/零尺寸按 hash 做否定缓存，避免每帧重复解码。
     failed: HashSet<String>,
+    /// 最近一帧用到的 key，包括还没有图片的。
+    visible: HashSet<String>,
+    /// 已移出缓存、等下一帧从显存纹理集中删除的图片。
+    released: Vec<Arc<RenderImage>>,
 }
 
 impl CoverCache {
@@ -25,13 +32,31 @@ impl CoverCache {
         Self {
             images: HashMap::new(),
             failed: HashSet::new(),
+            visible: HashSet::new(),
+            released: Vec::new(),
         }
     }
 
     /// 只保留仍被专辑引用且模型里仍存在的 hash；换图或删除都释放旧图。
-    pub(crate) fn retain(&mut self, keep: &HashSet<String>) {
-        self.images.retain(|key, _| keep.contains(key));
-        self.failed.retain(|key| keep.contains(key));
+    pub(crate) fn retain(&mut self, keep: &HashSet<&str>) {
+        let removed = self
+            .images
+            .extract_if(|key, _| !keep.contains(key.as_str()))
+            .map(|(_, image)| image);
+        self.released.extend(removed);
+        self.failed.retain(|key| keep.contains(key.as_str()));
+    }
+
+    /// 每帧渲染前调用：重新统计可见封面，释放不再使用的纹理。
+    pub(crate) fn begin_frame(&mut self, window: &mut Window, cx: &mut App) {
+        self.visible.clear();
+        for image in self.released.drain(..) {
+            cx.drop_image(image, Some(window));
+        }
+    }
+
+    pub(crate) fn visible(&self) -> Vec<String> {
+        self.visible.iter().cloned().collect()
     }
 
     /// 仅在槽位真正要显示时准备；同 hash 直接复用同一 `Arc<RenderImage>`。
@@ -41,6 +66,9 @@ impl CoverCache {
         covers: &HashMap<String, Arc<CoverImage>>,
     ) -> Option<Arc<RenderImage>> {
         let key = key?;
+        if !self.visible.contains(key) {
+            self.visible.insert(key.to_owned());
+        }
         if let Some(image) = self.images.get(key) {
             return Some(Arc::clone(image));
         }
@@ -174,9 +202,11 @@ mod tests {
 
         // 换 hash：h1 仍在 covers 里但不再被引用，也应释放；h2 按需准备。
         covers.insert("h2".to_owned(), cover([1, 1], vec![50, 60, 70, 80]));
-        let keep = HashSet::from(["h2".to_owned()]);
+        let keep = HashSet::from(["h2"]);
         cache.retain(&keep);
         assert!(cache.keys_for_test().is_empty());
+        assert_eq!(cache.released.len(), 1);
+        cache.released.clear();
         assert!(weak.upgrade().is_none(), "旧 hash 的渲染图应释放");
         let second = cache.get(Some("h2"), &covers).expect("h2");
         assert!(!std::ptr::eq(first_ptr, Arc::as_ptr(&second)));

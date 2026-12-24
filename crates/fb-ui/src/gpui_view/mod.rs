@@ -349,19 +349,19 @@ impl GpuiView {
             // 只在静态列表变化时清理旧曲目缓存；播放 tick 不触发。
             self.playlists.retain_tracks(&self.model);
         }
-        let keep_covers: std::collections::HashSet<String> = self
+        let keep_covers: std::collections::HashSet<&str> = self
             .model
             .albums
             .iter()
-            .filter_map(|album| album.cover_key.clone())
+            .filter_map(|album| album.cover_key.as_deref())
             .chain(
                 self.model
                     .remote
                     .albums
                     .iter()
-                    .filter_map(|album| album.cover_art.clone()),
+                    .filter_map(|album| album.cover_art.as_deref()),
             )
-            .filter(|key| self.model.covers.contains_key(key))
+            .filter(|key| self.model.covers.contains_key(*key))
             .collect();
         self.covers.retain(&keep_covers);
         self.playlists.sync(&self.model, &self.focus.root);
@@ -379,6 +379,11 @@ impl GpuiView {
             self.selected_album = self.model.albums.first().map(|album| album.key.clone());
         }
         cx.notify();
+    }
+
+    /// 最近一帧要显示的封面 key；宿主据此准备 [`UiModel::covers`]。
+    pub fn visible_covers(&self) -> Vec<String> {
+        self.covers.visible()
     }
 
     /// 宿主在偏好落盘失败/恢复时调用；只在状态翻转时重绘。
@@ -2355,6 +2360,7 @@ impl Render for GpuiView {
         self.window_width = window.viewport_size().width.as_f32();
         self.rendered_tracks.set(0);
         self.rendered_albums.set(0);
+        self.covers.begin_frame(window, cx);
         self.ensure_search_caches(cx);
         let p = self.palette();
         let mut root = div()

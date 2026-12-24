@@ -232,7 +232,8 @@ impl Shell {
         self.poll_tray(window, cx);
         self.app.poll_audio();
         self.app.poll_scan();
-        self.app.poll_covers();
+        let visible_covers = self.view.read(cx).visible_covers();
+        self.app.sync_covers(&visible_covers);
         self.app.poll_convert();
         self.app.poll_dialog();
         self.app.poll_remote();
@@ -340,6 +341,11 @@ impl Shell {
     /// 比较后才覆盖。返回 true 时视图才重绘；稳态 tick 不产生渲染。
     fn push_model(&mut self, cx: &mut GpuiApp) {
         let rebuilt = self.app.sync_model();
+        let covers = self
+            .app
+            .covers
+            .take_changed()
+            .then(|| self.app.covers.images());
         let save_failed = self.app.settings_save_failed;
         let view = self.view.clone();
         let app = &mut self.app;
@@ -352,7 +358,10 @@ impl Shell {
                         model.tracks = std::mem::take(&mut app.model.tracks);
                         model.playlists = std::mem::take(&mut app.model.playlists);
                         model.auto_playlists = std::mem::take(&mut app.model.auto_playlists);
-                        model.covers = std::mem::take(&mut app.model.covers);
+                    }
+                    if let Some(covers) = covers {
+                        model.covers = covers;
+                        changed = true;
                     }
                     update_if_changed(&mut model.playback, &app.model.playback, &mut changed);
                     update_if_changed(&mut model.remote, &app.model.remote, &mut changed);

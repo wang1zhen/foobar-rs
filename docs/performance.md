@@ -66,8 +66,8 @@ M6 性能验收，只覆盖 `fb-library` 后端；环境与素材：
    看主线程热点是否落在 `rebuild_static_model`、`playback_view`、搜索过滤或 SQLite；条件允许时临时打点，确认 p95 而不是平均值。
 4. **数据库**：对 `library.sqlite` 执行 `sqlite3 library.sqlite '.timer on'` 加 `EXPLAIN QUERY PLAN`
    复核搜索/快照 SQL；当前搜索是 `LIKE '%q%'`，无法用索引（见下）。
-5. **内存**：`/usr/bin/time -v ./target/release/fb-app` 或 `heaptrack` 看峰值 RSS；封面缓存是
-   `HashMap<String, Arc<CoverImage>>`，按数量 × 1 MiB 估算。
+5. **内存**：`/usr/bin/time -v ./target/release/fb-app` 或 `heaptrack` 看峰值 RSS；封面缓存有上限，
+   不随曲库增长。
 6. **体积**：`cargo bloat --release -p fb-app`；随包字体约 17 MB，属于已知常量。
 
 ## 现状与瓶颈
@@ -78,18 +78,17 @@ M6 性能验收，只覆盖 `fb-library` 后端；环境与素材：
   只在 snapshot 或封面变化时重建。`playback_view` 仍线性查找当前曲目。
 - **同步 SQLite 调用**：播放列表操作、评分、标签编辑和 `reload_snapshot` 在 GUI 线程执行。库在 10k
   规模通常低于一帧，但机械盘、WAL 检查点或标签写回会直接卡界面。
-- **封面**：`refresh_covers` 在 `fb-covers` 线程读库、解码并缩到 512 px，分批送回；缓存只增不删，
-  500 张约占 500 MiB。
+- **封面**：界面报告正在显示的封面，`fb-covers` 线程只解码这些并缩到 320 px；最多保留 160 张
+  （约 64 MiB，界面另有一份渲染图），按最近显示淘汰并释放显存纹理。
 - **搜索**：客户端过滤，对全库 title/artist/album 做 `to_lowercase()` 再 `contains`。
 - **虚拟化**：专辑网格和曲目列表使用 GPUI `uniform_list`，只构建可见行。
 
 ### 剩余优化项（先实测再做）
 
-1. 封面缓存加 LRU 或存 256 px 缩略图，这是内存目标的主要风险。
-2. 模型重建时预先生成小写搜索字段。
-3. 播放列表写操作和标签编辑移到后台线程。
-4. 扫描按 2–4 线程并行解析标签。
-5. 远程缓存断点续传与硬配额。
+1. 模型重建时预先生成小写搜索字段。
+2. 播放列表写操作和标签编辑移到后台线程。
+3. 扫描按 2–4 线程并行解析标签。
+4. 远程缓存断点续传与硬配额。
 
 ### 远程缓存
 
@@ -105,4 +104,4 @@ M6 性能验收，只覆盖 `fb-library` 后端；环境与素材：
 
 | 日期 | 构建 | 素材（曲目/专辑） | 冷扫描 | snapshot | 搜索 p95 | 滚动 p95 | 启动 | RSS |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 待测 | | | | | | | | |
+| 2026-12-24 | release，Xvfb + 软件渲染 | 合成 FLAC，20,000 / 14,984，封面 800 px × 2,000 | 0.4 s（文件已在页缓存） | — | — | 未测帧时间；每秒 60 次滚轮时主线程占 12% | 窗口约 0.1 s 内出现 | 约 300 MiB |

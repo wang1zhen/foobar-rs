@@ -4,6 +4,7 @@
 //! 本模块把动作落到 `fb-library` / `fb-core` / `fb-audio`，再每帧把状态推回界面。
 
 mod converter;
+mod covers;
 mod credentials;
 mod hotkeys;
 mod plugin_worker;
@@ -24,6 +25,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use covers::Covers;
 use credentials::{CredentialRequest, Login};
 use fb_audio::EqSettings;
 use fb_audio::worker::{
@@ -43,8 +45,8 @@ use fb_remote::{
     RemoteOperation, ServerInfo, Song as RemoteSong,
 };
 use fb_ui::{
-    AutoPlaylistItem, CoverImage, LibraryFolder, OutputDeviceItem, PlaybackStatus as UiStatus,
-    PlaybackView, PlaylistItem, PluginCommandItem, PluginImporterItem, PluginItem, PluginPanelItem,
+    AutoPlaylistItem, LibraryFolder, OutputDeviceItem, PlaybackStatus as UiStatus, PlaybackView,
+    PlaylistItem, PluginCommandItem, PluginImporterItem, PluginItem, PluginPanelItem,
     PluginSourceItem, PluginSourceResultItem, PluginSourceTrackItem, RadioStationItem,
     RemoteAlbumItem, RemoteTrackItem, RemoteView, RepeatView, SourceItem, SourceKind, TagEditItem,
     TrackItem, UiAction, UiModel, UiPreferences, UpNextItem,
@@ -141,9 +143,6 @@ enum DialogPurpose {
     },
 }
 
-/// 封面线程发回的一张图；`Err` 表示读库失败。
-type DecodedCover = Result<(String, Arc<CoverImage>), String>;
-
 type PendingDialog = (
     DialogPurpose,
     Pin<Box<dyn Future<Output = Option<rfd::FileHandle>>>>,
@@ -158,7 +157,7 @@ struct PendingPluginSource {
 struct App {
     library: Library,
     snapshot: LibrarySnapshot,
-    cover_cache: HashMap<String, Arc<CoverImage>>,
+    covers: Covers,
     /// 送给界面的模型；静态部分只在 snapshot/covers 变化时重建。
     model: UiModel,
     /// `model` 静态部分对应的 snapshot 版本。
@@ -217,7 +216,6 @@ struct App {
     settings_path: PathBuf,
     db_path: PathBuf,
     scan_rx: Option<Receiver<ScanOutcome>>,
-    cover_rx: Option<Receiver<DecodedCover>>,
     convert_rx: Option<Receiver<converter::BatchReport>>,
     dialog: Option<PendingDialog>,
     status: Option<String>,
@@ -272,7 +270,7 @@ impl App {
         let app = Self {
             library,
             snapshot,
-            cover_cache: HashMap::new(),
+            covers: Covers::default(),
             model: UiModel::default(),
             model_generation: 0,
             snapshot_generation: 1,
@@ -325,7 +323,6 @@ impl App {
             settings_path,
             db_path,
             scan_rx: None,
-            cover_rx: None,
             convert_rx: None,
             dialog: None,
             status: (!notes.is_empty()).then(|| notes.join("；")),
@@ -337,7 +334,6 @@ impl App {
     /// 首次展示前的一次性初始化：封面、模型、音量/EQ、启动扫描与插件加载。
     /// 放在透明地接入托盘/媒体控制之后调用，保持旧版状态行里降级提示的顺序。
     fn startup(&mut self) {
-        self.refresh_covers();
         self.sync_model();
         self.send_audio(AudioCommand::SetVolume(self.playback.volume()));
         self.send_eq();
@@ -395,7 +391,7 @@ impl App {
     fn sync_model(&mut self) -> bool {
         let rebuilt = self.model_generation != self.snapshot_generation;
         if rebuilt {
-            rebuild_static_model(&mut self.model, &self.snapshot, &self.cover_cache);
+            rebuild_static_model(&mut self.model, &self.snapshot);
             self.model_generation = self.snapshot_generation;
         }
         let position = self
@@ -795,7 +791,7 @@ impl App {
         let note = match outcome.result {
             Ok(snapshot) => {
                 self.snapshot = snapshot;
-                self.refresh_covers();
+                self.snapshot_changed();
                 format!(
                     "扫描 {} 首，{} 错误，{} 个目录",
                     outcome.scanned, outcome.errors, outcome.folder_count
@@ -810,7 +806,7 @@ impl App {
         match self.library.snapshot() {
             Ok(snapshot) => {
                 self.snapshot = snapshot;
-                self.refresh_covers();
+                self.snapshot_changed();
             }
             Err(err) => self.status = Some(format!("媒体库读取失败：{err}")),
         }
@@ -1141,53 +1137,39 @@ impl App {
         }
     }
 
-    /// 标记 snapshot 已变化，并在后台线程解码缺失的封面，由
-    /// [`Self::poll_covers`] 分批收回。
-    fn refresh_covers(&mut self) {
+    /// 让下一次 [`Self::sync_model`] 重建曲目、专辑和播放列表。
+    fn snapshot_changed(&mut self) {
         self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
-        let missing = missing_covers(&self.snapshot.albums, &self.cover_cache);
+    }
+
+    /// 收回解码好的封面，并为界面当前显示的封面补齐缺失的图片。
+    fn sync_covers(&mut self, visible: &[String]) {
+        if let Err(err) = self.covers.poll() {
+            self.status = Some(err);
+        }
+        let missing = self.covers.show(visible);
         if missing.is_empty() {
             return;
         }
-        let db_path = self.db_path.clone();
-        let (tx, rx) = mpsc::channel();
-        let spawned = thread::Builder::new()
-            .name("fb-covers".into())
-            .spawn(move || {
-                // 新一轮刷新会丢掉旧 receiver，发送失败即停止旧任务。
-                let result = decode_covers(&db_path, missing, |hash, image| {
-                    tx.send(Ok((hash, image))).is_ok()
-                });
-                if let Err(err) = result {
-                    let _ = tx.send(Err(err));
-                }
+        let remote_ids: HashSet<&str> = self
+            .remote_view
+            .albums
+            .iter()
+            .filter_map(|album| album.cover_art.as_deref())
+            .collect();
+        let (remote, local): (Vec<_>, Vec<_>) = missing
+            .into_iter()
+            .partition(|key| remote_ids.contains(key.as_str()));
+        for id in remote {
+            self.covers.mark_requested(&id);
+            self.remote_covers.insert(id.clone());
+            self.send_remote(RemoteCommand::CoverArt {
+                session: self.remote_session,
+                id,
             });
-        match spawned {
-            Ok(_) => self.cover_rx = Some(rx),
-            Err(err) => self.status = Some(format!("无法启动封面线程：{err}")),
         }
-    }
-
-    fn poll_covers(&mut self) {
-        let Some(rx) = &self.cover_rx else {
-            return;
-        };
-        let before = self.cover_cache.len();
-        let done = loop {
-            match rx.try_recv() {
-                Ok(Ok((hash, image))) => {
-                    self.cover_cache.insert(hash, image);
-                }
-                Ok(Err(err)) => self.status = Some(format!("读取封面失败：{err}")),
-                Err(TryRecvError::Empty) => break false,
-                Err(TryRecvError::Disconnected) => break true,
-            }
-        };
-        if done {
-            self.cover_rx = None;
-        }
-        if self.cover_cache.len() != before {
-            self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
+        if let Err(err) = self.covers.load_local(&self.db_path, local) {
+            self.status = Some(err);
         }
     }
 
@@ -2643,28 +2625,8 @@ impl App {
         self.start_growing_playback();
     }
 
-    fn request_remote_covers(&mut self) {
-        let ids: Vec<String> = self
-            .remote_view
-            .albums
-            .iter()
-            .filter_map(|album| album.cover_art.clone())
-            .filter(|id| !id.is_empty() && self.remote_covers.insert(id.clone()))
-            .collect();
-        for id in ids {
-            self.send_remote(RemoteCommand::CoverArt {
-                session: self.remote_session,
-                id,
-            });
-        }
-    }
-
     fn clear_remote_covers(&mut self) {
-        for id in self.remote_covers.drain() {
-            if self.cover_cache.remove(&id).is_some() {
-                self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
-            }
-        }
+        self.covers.forget(self.remote_covers.drain());
     }
 
     fn handle_remote_event(&mut self, event: RemoteEvent) {
@@ -2705,7 +2667,6 @@ impl App {
                 }
                 self.remote_view.has_more = has_more;
                 self.remote_view.loading = false;
-                self.request_remote_covers();
             }
             RemoteEvent::Search { albums, songs, .. } => {
                 self.remote_view.albums = albums.iter().map(remote_album_item).collect();
@@ -2713,13 +2674,9 @@ impl App {
                 self.remote_view.selected_album = None;
                 self.remote_view.has_more = false;
                 self.remote_view.loading = false;
-                self.request_remote_covers();
             }
             RemoteEvent::CoverArt { id, data, .. } => {
-                if let Some(image) = decode_cover(&data) {
-                    self.cover_cache.insert(id, Arc::new(image));
-                    self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
-                }
+                self.covers.insert(id, covers::decode(&data));
             }
             RemoteEvent::AlbumTracks {
                 album_id, songs, ..
@@ -3039,11 +2996,7 @@ impl App {
 // ---- 纯函数：媒体库/播放状态 → 界面模型 ----
 
 /// 用 snapshot/covers 重建模型的静态部分，保留已有 Vec 容量避免每帧重新分配。
-fn rebuild_static_model(
-    model: &mut UiModel,
-    snapshot: &LibrarySnapshot,
-    covers: &HashMap<String, Arc<CoverImage>>,
-) {
+fn rebuild_static_model(model: &mut UiModel, snapshot: &LibrarySnapshot) {
     model.albums.clear();
     model.albums.extend(snapshot.albums.iter().map(album_item));
     model.tracks.clear();
@@ -3056,12 +3009,6 @@ fn rebuild_static_model(
     model
         .auto_playlists
         .extend(snapshot.autoplaylists.iter().map(auto_playlist_item));
-    model.covers.clear();
-    model.covers.extend(
-        covers
-            .iter()
-            .map(|(key, image)| (key.clone(), Arc::clone(image))),
-    );
 }
 
 /// 与 `fb-library` 的专辑分组键保持一致。
@@ -3419,52 +3366,6 @@ fn auto_playlist_item(playlist: &AutoPlaylist) -> AutoPlaylistItem {
 }
 
 // ---- 纯函数：封面 / 播放列表导入导出 ----
-
-fn decode_cover(data: &[u8]) -> Option<CoverImage> {
-    let image = image::load_from_memory(data).ok()?;
-    let image = if image.width() > 512 || image.height() > 512 {
-        image.thumbnail(512, 512)
-    } else {
-        image
-    };
-    let rgba = image.to_rgba8();
-    CoverImage::new(
-        [rgba.width() as usize, rgba.height() as usize],
-        rgba.into_raw(),
-    )
-}
-
-/// 专辑引用但尚未解码的封面，去重。
-fn missing_covers(
-    albums: &[AlbumSummary],
-    cache: &HashMap<String, Arc<CoverImage>>,
-) -> Vec<String> {
-    let mut seen = HashSet::new();
-    albums
-        .iter()
-        .filter_map(|album| album.cover_hash.as_ref())
-        .filter(|hash| !cache.contains_key(*hash) && seen.insert(*hash))
-        .cloned()
-        .collect()
-}
-
-/// 用独立连接读取并解码封面；坏图跳过，`emit` 返回 false 时停止。
-fn decode_covers(
-    db_path: &Path,
-    hashes: Vec<String>,
-    mut emit: impl FnMut(String, Arc<CoverImage>) -> bool,
-) -> Result<(), String> {
-    let library = Library::open(db_path).map_err(|err| err.to_string())?;
-    for hash in hashes {
-        if let Some(cover) = library.cover(&hash).map_err(|err| err.to_string())?
-            && let Some(image) = decode_cover(&cover.data)
-            && !emit(hash, Arc::new(image))
-        {
-            break;
-        }
-    }
-    Ok(())
-}
 
 fn playlist_name_from_path(path: &Path) -> String {
     path.file_stem()
@@ -4474,13 +4375,8 @@ mod tests {
         }
     }
 
-    fn cover(rgba: [u8; 4]) -> Arc<CoverImage> {
-        Arc::new(CoverImage::new([1, 1], rgba.to_vec()).expect("1x1 RGBA"))
-    }
-
     #[test]
     fn rebuild_static_model_drops_tracks_missing_from_shrunk_snapshot() {
-        let covers = HashMap::new();
         let mut model = UiModel::default();
         let two = LibrarySnapshot {
             tracks: vec![
@@ -4491,7 +4387,7 @@ mod tests {
             playlists: Vec::new(),
             autoplaylists: Vec::new(),
         };
-        rebuild_static_model(&mut model, &two, &covers);
+        rebuild_static_model(&mut model, &two);
         assert_eq!(model.tracks.len(), 2);
 
         let one = LibrarySnapshot {
@@ -4500,30 +4396,9 @@ mod tests {
             playlists: Vec::new(),
             autoplaylists: Vec::new(),
         };
-        rebuild_static_model(&mut model, &one, &covers);
+        rebuild_static_model(&mut model, &one);
         assert_eq!(model.tracks.len(), 1);
         assert_eq!(model.tracks[0].id, "local:/a.flac");
-    }
-
-    #[test]
-    fn rebuild_static_model_replaces_covers_wholesale() {
-        let snapshot = LibrarySnapshot {
-            tracks: Vec::new(),
-            albums: Vec::new(),
-            playlists: Vec::new(),
-            autoplaylists: Vec::new(),
-        };
-        let mut model = UiModel::default();
-        let mut old = HashMap::new();
-        old.insert("old".to_owned(), cover([255, 0, 0, 255]));
-        rebuild_static_model(&mut model, &snapshot, &old);
-        assert!(model.covers.contains_key("old"));
-
-        let mut new = HashMap::new();
-        new.insert("new".to_owned(), cover([0, 0, 255, 255]));
-        rebuild_static_model(&mut model, &snapshot, &new);
-        assert!(model.covers.contains_key("new"));
-        assert!(!model.covers.contains_key("old"));
     }
 
     fn test_app() -> (tempfile::TempDir, App) {
@@ -5131,18 +5006,17 @@ mod tests {
             cover_art: Some("al-a".into()),
             ..RemoteAlbumItem::default()
         }];
-        app.request_remote_covers();
+        let visible = ["al-a".to_owned()];
+        app.sync_covers(&visible);
         assert!(app.remote_covers.contains("al-a"));
         app.handle_remote_event(RemoteEvent::CoverArt {
             session: app.remote_session,
             id: "al-a".into(),
             data: PNG_1X1.to_vec(),
         });
-        app.sync_model();
-        assert!(app.model.covers.contains_key("al-a"));
+        assert!(app.covers.images().contains_key("al-a"));
         app.disconnect_remote();
-        app.sync_model();
-        assert!(!app.model.covers.contains_key("al-a"));
+        assert!(app.covers.images().is_empty());
     }
 
     #[test]
@@ -5986,35 +5860,27 @@ mod tests {
     }
 
     #[test]
-    fn decode_cover_accepts_png_and_rejects_garbage() {
-        let image = decode_cover(PNG_1X1).expect("内置 1x1 PNG 应能解码");
-        assert_eq!(image.size(), [1, 1]);
-        assert_eq!(image.pixels(), &[255, 0, 0, 255]);
-        assert!(decode_cover(b"not an image").is_none());
-    }
-
-    #[test]
-    fn covers_decode_in_batches_and_skip_cached_or_missing_ones() {
+    fn visible_covers_load_from_the_library() {
         let (dir, library, _song) = library_with_wav(true);
         let snapshot = library.snapshot().unwrap();
         let hash = snapshot.albums[0]
             .cover_hash
             .clone()
             .expect("目录封面应进入专辑");
-        let mut cache = HashMap::new();
-        let missing = missing_covers(&snapshot.albums, &cache);
-        assert_eq!(missing, std::slice::from_ref(&hash));
-        decode_covers(
-            &dir.path().join("library.sqlite"),
-            missing,
-            |hash, image| {
-                cache.insert(hash, image);
-                true
-            },
-        )
-        .unwrap();
-        assert!(cache.contains_key(&hash));
-        assert!(missing_covers(&snapshot.albums, &cache).is_empty());
+        let mut covers = Covers::default();
+        let visible = [hash.clone(), "gone".to_owned()];
+        let missing = covers.show(&visible);
+        covers
+            .load_local(&dir.path().join("library.sqlite"), missing)
+            .unwrap();
+        for _ in 0..1_000 {
+            covers.poll().unwrap();
+            if covers.show(&visible).is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(covers.images().keys().collect::<Vec<_>>(), [&hash]);
         assert_eq!(
             album_item(&snapshot.albums[0]).cover_key.as_deref(),
             Some(hash.as_str())
@@ -6023,7 +5889,6 @@ mod tests {
         let (_dir, library, _song) = library_with_wav(false);
         let snapshot = library.snapshot().unwrap();
         assert_eq!(album_item(&snapshot.albums[0]).cover_key, None);
-        assert!(missing_covers(&snapshot.albums, &HashMap::new()).is_empty());
     }
 
     #[test]
