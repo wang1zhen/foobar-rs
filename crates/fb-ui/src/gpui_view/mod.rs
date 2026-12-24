@@ -5,6 +5,7 @@
 //! 不碰音频、媒体库、网络或磁盘。
 //!
 
+mod browse;
 mod covers;
 mod glyphs;
 mod layout_edit;
@@ -37,6 +38,7 @@ use crate::prefs::{LayoutPreset, UiPreferences};
 use crate::shortcuts::{Command, KeyCombo};
 use crate::{format_time, grouped};
 
+use self::browse::BrowseState;
 use self::covers::CoverCache;
 use self::glyphs::{Glyph, icon};
 use self::layout_edit::{LayoutEditState, ResizeEdge};
@@ -66,17 +68,36 @@ pub struct PreferencesChanged(pub UiPreferences);
 enum ViewKind {
     Albums,
     Tracks,
+    Folders,
     Playlists,
     Sources,
 }
 
 impl ViewKind {
-    const ALL: [Self; 4] = [Self::Albums, Self::Tracks, Self::Playlists, Self::Sources];
+    const ALL: [Self; 5] = [
+        Self::Albums,
+        Self::Tracks,
+        Self::Folders,
+        Self::Playlists,
+        Self::Sources,
+    ];
+
+    /// 导航行与标题胶囊的测试 selector。
+    fn selectors(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Albums => ("nav-albums", "view-pill-0"),
+            Self::Tracks => ("nav-tracks", "view-pill-1"),
+            Self::Folders => ("nav-folders", "view-pill-4"),
+            Self::Playlists => ("nav-playlists", "view-pill-2"),
+            Self::Sources => ("nav-sources", "view-pill-3"),
+        }
+    }
 
     fn nav_label(self) -> &'static str {
         match self {
             Self::Albums => "媒体库",
             Self::Tracks => "本地",
+            Self::Folders => "文件夹",
             Self::Playlists => "播放列表",
             Self::Sources => "远程源",
         }
@@ -86,6 +107,7 @@ impl ViewKind {
         match self {
             Self::Albums => "媒体库",
             Self::Tracks => "本地曲目",
+            Self::Folders => "文件夹",
             Self::Playlists => "播放列表",
             Self::Sources => "来源",
         }
@@ -95,6 +117,7 @@ impl ViewKind {
         match self {
             Self::Albums => Glyph::Library,
             Self::Tracks => Glyph::Local,
+            Self::Folders => Glyph::Folder,
             Self::Playlists => Glyph::Playlist,
             Self::Sources => Glyph::Remote,
         }
@@ -105,6 +128,7 @@ impl ViewKind {
         match self {
             Self::Albums => "专辑",
             Self::Tracks => "曲目",
+            Self::Folders => "文件夹",
             Self::Playlists => "播放列表",
             Self::Sources => "来源",
         }
@@ -117,6 +141,8 @@ enum FormatFilter {
     Lossless,
     Lossy,
 }
+
+const LOSSLESS: [&str; 6] = ["flac", "wav", "alac", "wavpack", "ape", "aiff"];
 
 impl FormatFilter {
     const ALL: [Self; 3] = [Self::All, Self::Lossless, Self::Lossy];
@@ -132,16 +158,11 @@ impl FormatFilter {
     fn matches(self, format: &str) -> bool {
         match self {
             Self::All => true,
-            Self::Lossless => {
-                format.eq_ignore_ascii_case("flac")
-                    || format.eq_ignore_ascii_case("wav")
-                    || format.eq_ignore_ascii_case("alac")
-            }
-            Self::Lossy => {
-                format.eq_ignore_ascii_case("mp3")
-                    || format.eq_ignore_ascii_case("aac")
-                    || format.eq_ignore_ascii_case("ogg")
-            }
+            Self::Lossless => LOSSLESS
+                .iter()
+                .any(|name| format.eq_ignore_ascii_case(name)),
+            // M4A 里可能是 AAC 也可能是 ALAC，扫描时不区分，按常见情况归为有损。
+            Self::Lossy => !Self::Lossless.matches(format),
         }
     }
 }
@@ -156,8 +177,8 @@ struct Focus {
     prefs_retry: FocusHandle,
     add_folder: FocusHandle,
     scan: FocusHandle,
-    nav: [FocusHandle; 4],
-    pills: [FocusHandle; 4],
+    nav: [FocusHandle; 5],
+    pills: [FocusHandle; 5],
     filters: [FocusHandle; 3],
     prev: FocusHandle,
     play: FocusHandle,
@@ -233,6 +254,11 @@ struct SearchCaches {
     filter: Option<FormatFilter>,
     albums: Vec<usize>,
     tracks: Vec<usize>,
+    /// 以下两项只在文件夹视图里有内容。
+    folders: Vec<browse::FolderEntry>,
+    /// 当前文件夹及其下级目录里通过筛选的曲目。
+    in_folder: Vec<usize>,
+    view: Option<ViewKind>,
     dirty: bool,
     rebuilds: usize,
 }
@@ -251,6 +277,7 @@ pub struct GpuiView {
     list_revision: ListRevision,
     settings: SettingsState,
     playlists: PlaylistsState,
+    browse: BrowseState,
     radio: RadioState,
     remote: RemoteState,
     plugins: PluginsState,
@@ -289,6 +316,7 @@ impl GpuiView {
         let list_revision = list_revision(&model);
         let settings = SettingsState::new(palette, cx);
         let playlists = PlaylistsState::new(palette, cx);
+        let browse = BrowseState::new(cx);
         let radio = RadioState::new(palette, cx);
         let remote = RemoteState::new(palette, &model.remote, cx);
         let tags = TagsState::new(palette, cx);
@@ -309,6 +337,7 @@ impl GpuiView {
             list_revision,
             settings,
             playlists,
+            browse,
             radio,
             remote,
             plugins: PluginsState::default(),
@@ -348,6 +377,7 @@ impl GpuiView {
             self.search_caches.dirty = true;
             // 只在静态列表变化时清理旧曲目缓存；播放 tick 不触发。
             self.playlists.retain_tracks(&self.model);
+            self.browse.retain(&self.model);
         }
         let keep_covers: std::collections::HashSet<&str> = self
             .model
@@ -467,6 +497,7 @@ impl GpuiView {
         if !self.search_caches.dirty
             && self.search_caches.query == query
             && self.search_caches.filter == Some(filter)
+            && self.search_caches.view == Some(self.view)
         {
             return;
         }
@@ -481,7 +512,7 @@ impl GpuiView {
             .filter(|(_, album)| crate::matches_query(&query, &[&album.title, &album.artist]))
             .map(|(index, _)| index)
             .collect();
-        let tracks = self
+        let mut tracks: Vec<usize> = self
             .model
             .tracks
             .iter()
@@ -493,6 +524,28 @@ impl GpuiView {
             .map(|(index, _)| index)
             .collect();
 
+        if let Some(sort) = &self.prefs.columns.sort {
+            browse::sort_tracks(&mut tracks, &self.model.tracks, sort);
+        }
+        let mut folders = Vec::new();
+        let mut in_folder = Vec::new();
+        if self.view == ViewKind::Folders {
+            in_folder = tracks.clone();
+            if let Some(folder) = self.browse.folder.as_deref() {
+                in_folder.retain(|&index| browse::is_inside(&self.model.tracks[index], folder));
+            }
+            if query.is_empty() {
+                (folders, tracks) =
+                    browse::folder_contents(&self.model, self.browse.folder.as_deref(), &in_folder);
+            } else {
+                // 搜索时直接列出下级目录里的全部匹配。
+                tracks.clone_from(&in_folder);
+            }
+        }
+
+        self.search_caches.folders = folders;
+        self.search_caches.in_folder = in_folder;
+        self.search_caches.view = Some(self.view);
         self.search_caches.query = query;
         self.search_caches.filter = Some(filter);
         self.search_caches.albums = albums;
@@ -520,6 +573,7 @@ impl GpuiView {
             || f.nav.iter().any(|handle| handle.is_focused(window))
             || f.pills.iter().any(|handle| handle.is_focused(window))
             || f.filters.iter().any(|handle| handle.is_focused(window))
+            || self.browse.button_focused(window)
             || self.radio.button_focused(window)
             || self.remote.button_focused(window)
             || self.plugins.button_focused(window)
@@ -628,6 +682,9 @@ impl GpuiView {
             return;
         }
         if input_focused {
+            return;
+        }
+        if self.selection_key(event, window, cx) {
             return;
         }
         self.handle_shortcuts(event, window, cx);
@@ -911,13 +968,13 @@ impl GpuiView {
             .iter()
             .map(|view| self.nav_badge(*view))
             .collect();
-        let mut rows = Vec::with_capacity(4);
+        let mut rows = Vec::with_capacity(ViewKind::ALL.len());
         for (index, view) in ViewKind::ALL.into_iter().enumerate() {
             let selected = self.view == view;
             let target = view;
             rows.push(nav_row(
                 ("nav-view", index),
-                ["nav-albums", "nav-tracks", "nav-playlists", "nav-sources"][index],
+                view.selectors().0,
                 view.glyph(),
                 view.nav_label(),
                 counts[index].clone(),
@@ -970,6 +1027,7 @@ impl GpuiView {
         match view {
             ViewKind::Albums => format!("{} 张", grouped(self.model.albums.len())),
             ViewKind::Tracks => format!("{} 首", grouped(self.model.tracks.len())),
+            ViewKind::Folders => grouped(self.model.library_roots.len()),
             ViewKind::Playlists => grouped(self.model.playlists.len()),
             ViewKind::Sources => grouped(self.model.sources.len()),
         }
@@ -978,7 +1036,9 @@ impl GpuiView {
     fn render_content(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.view;
         let body = match view {
-            ViewKind::Albums | ViewKind::Tracks => self.render_list_area(view, p, cx),
+            ViewKind::Albums | ViewKind::Tracks | ViewKind::Folders => {
+                self.render_list_area(view, p, cx)
+            }
             ViewKind::Playlists => self.render_playlists_view(p, cx),
             ViewKind::Sources => self.render_sources_view(p, cx),
         };
@@ -1006,6 +1066,7 @@ impl GpuiView {
         let subtitle = match view {
             ViewKind::Albums => format!("{} 张专辑", grouped(self.model.albums.len())),
             ViewKind::Tracks => format!("{} 首曲目", grouped(self.model.tracks.len())),
+            ViewKind::Folders => format!("{} 个音乐目录", grouped(self.model.library_roots.len())),
             ViewKind::Playlists => format!("{} 个播放列表", grouped(self.model.playlists.len())),
             ViewKind::Sources => format!("{} 个来源", grouped(self.model.sources.len())),
         };
@@ -1015,7 +1076,7 @@ impl GpuiView {
             .map(|(index, target)| {
                 view_pill(
                     ("view-pill", index),
-                    ["view-pill-0", "view-pill-1", "view-pill-2", "view-pill-3"][index],
+                    target.selectors().1,
                     target.title_short(),
                     view == target,
                     &self.focus.pills[index],
@@ -1098,7 +1159,7 @@ impl GpuiView {
     ) -> AnyElement {
         let empty = match view {
             ViewKind::Albums => self.model.albums.is_empty(),
-            ViewKind::Tracks => self.model.tracks.is_empty(),
+            ViewKind::Tracks | ViewKind::Folders => self.model.tracks.is_empty(),
             _ => true,
         };
         if empty {
@@ -1107,9 +1168,14 @@ impl GpuiView {
 
         let mut area = div().flex_1().min_h_0().flex().flex_col();
         area = area.child(self.render_filter_row(p, cx));
+        if view == ViewKind::Folders {
+            area = area.child(self.render_folder_bar(p, cx));
+        }
         let matches = match view {
             ViewKind::Albums => self.search_caches.albums.len(),
-            ViewKind::Tracks => self.search_caches.tracks.len(),
+            ViewKind::Tracks | ViewKind::Folders => {
+                self.search_caches.folders.len() + self.search_caches.tracks.len()
+            }
             _ => 0,
         };
         if matches == 0 {
@@ -1129,7 +1195,9 @@ impl GpuiView {
         }
         match view {
             ViewKind::Albums => area.child(self.render_album_grid(p, cx)).into_any_element(),
-            ViewKind::Tracks => area.child(self.render_track_list(p, cx)).into_any_element(),
+            ViewKind::Tracks | ViewKind::Folders => {
+                area.child(self.render_track_list(p, cx)).into_any_element()
+            }
             _ => area.into_any_element(),
         }
     }
@@ -1137,6 +1205,10 @@ impl GpuiView {
     fn render_filter_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let summary = match self.view {
             ViewKind::Albums => format!("{} 张专辑匹配", self.search_caches.albums.len()),
+            _ if !self.browse.selected.is_empty() => {
+                format!("已选 {} 首，右键批量操作", self.browse.selected.len())
+            }
+            ViewKind::Folders => format!("{} 首匹配", self.search_caches.in_folder.len()),
             _ => format!("{} 首匹配", self.search_caches.tracks.len()),
         };
         let chips: Vec<_> = FormatFilter::ALL
@@ -1429,14 +1501,20 @@ impl GpuiView {
 
     fn render_track_list(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *p;
-        let count = self.search_caches.tracks.len();
+        let folders = self.search_caches.folders.len();
+        let count = folders + self.search_caches.tracks.len();
+        let scroll = if self.view == ViewKind::Folders {
+            self.browse.folder_scroll.clone()
+        } else {
+            self.track_scroll.clone()
+        };
         let available = (self.content_width() - SPACE_L).max(0.0);
         let columns = layout_columns(
             &self.prefs.columns.columns_for("albums"),
             self.prefs.columns.show_custom,
             available,
         );
-        let header = self.track_header(&columns, &p);
+        let header = self.track_header(&columns, &p, Some(cx));
         let rendered = Rc::clone(&self.rendered_tracks);
         let columns_for_rows = columns.clone();
 
@@ -1446,7 +1524,11 @@ impl GpuiView {
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                 let mut out = Vec::with_capacity(range.len());
                 for position in range {
-                    out.push(this.track_row(position, &columns_for_rows, p, cx, &rendered));
+                    out.push(if position < this.search_caches.folders.len() {
+                        this.folder_row(position, p, cx)
+                    } else {
+                        this.track_row(position, &columns_for_rows, p, cx, &rendered)
+                    });
                 }
                 out
             }),
@@ -1459,10 +1541,16 @@ impl GpuiView {
             .flex_col()
             .mt(px(SPACE_S))
             .child(header)
-            .child(list.flex_1().min_h_0().track_scroll(&self.track_scroll))
+            .child(list.flex_1().min_h_0().track_scroll(&scroll))
     }
 
-    fn track_header(&self, columns: &[crate::columns::PlacedColumn], p: &Palette) -> Div {
+    fn track_header(
+        &self,
+        columns: &[crate::columns::PlacedColumn],
+        p: &Palette,
+        // 有值时列头可点击排序；远程专辑保持服务器给的顺序。
+        mut sortable: Option<&mut Context<Self>>,
+    ) -> Div {
         div()
             .flex()
             .items_center()
@@ -1471,13 +1559,12 @@ impl GpuiView {
             .px(px(SPACE_S))
             .text_size(px(CAPTION_SIZE))
             .text_color(color(p.on_surface_variant))
-            .children(columns.iter().map(|column| {
-                div()
-                    .w(px(column.width))
-                    .flex_shrink_0()
-                    .truncate()
-                    .child(column.field.label())
-            }))
+            .children(
+                columns
+                    .iter()
+                    .map(|column| self.header_cell(column, p, sortable.as_deref_mut()))
+                    .collect::<Vec<_>>(),
+            )
     }
 
     fn track_row(
@@ -1488,13 +1575,14 @@ impl GpuiView {
         cx: &mut Context<Self>,
         rendered: &Rc<Cell<usize>>,
     ) -> AnyElement {
-        let index = self.search_caches.tracks[position];
+        let index = self.search_caches.tracks[position - self.search_caches.folders.len()];
         let Some(track) = self.model.tracks.get(index) else {
             return div().into_any_element();
         };
         rendered.set(rendered.get() + 1);
 
         let playing = self.model.playback.track_id.as_deref() == Some(track.id.as_str());
+        let selected = self.browse.selected.contains(&track.id);
         let title = track.title.clone();
         let artist = track.artist.clone();
         let album = track.album.clone();
@@ -1607,7 +1695,7 @@ impl GpuiView {
             .track_focus(&row_focus)
             .role(Role::Button)
             .aria_label(SharedString::from(description))
-            .aria_selected(playing)
+            .aria_selected(playing || selected)
             .debug_selector(move || format!("track-{index}"))
             .h(px(TRACK_ROW))
             .w_full()
@@ -1618,15 +1706,14 @@ impl GpuiView {
             .rounded(px(RADIUS_M))
             .cursor_pointer()
             .when(playing, |el| el.bg(color(p.surface_container)))
-            .when(!playing, |el| {
+            .when(selected, |el| el.bg(color(p.surface_container_highest)))
+            .when(!playing && !selected, |el| {
                 el.hover(|style| style.bg(color(p.surface_container_high)))
             })
             .on_click(cx.listener({
                 let track_id = track_id.clone();
-                move |this, _, _, cx| {
-                    if this.model.tracks.iter().any(|item| item.id == track_id) {
-                        this.emit_action(cx, UiAction::PlayTrack(track_id.clone()));
-                    }
+                move |this, event: &gpui::ClickEvent, _, cx| {
+                    this.click_track(&track_id, event.modifiers(), cx);
                 }
             }))
             .on_mouse_down(
@@ -1890,7 +1977,7 @@ impl GpuiView {
                     "编辑当前曲目标签",
                     edit_target,
                     &self.focus.edit_tags,
-                    |this, id, window, cx| this.open_tag_edit(id, window, cx),
+                    |this, id, window, cx| this.open_tag_edit(&[id.to_owned()], window, cx),
                 )),
         );
         if !up_next.is_empty() {
@@ -2462,17 +2549,28 @@ impl GpuiView {
         if event.keystroke.modifiers.modified() {
             return false;
         }
-        let count = self.search_caches.tracks.len();
+        let folders = self.search_caches.folders.len();
+        let count = folders + self.search_caches.tracks.len();
         let Some(target) = navigation_target(&event.keystroke.key, position, count, 1) else {
             return false;
         };
-        let index = self.search_caches.tracks[target];
-        let Some(id) = self.model.tracks.get(index).map(|track| track.id.clone()) else {
-            return false;
+        let id = match self.search_caches.folders.get(target) {
+            Some(folder) => format!("{}{}", browse::FOLDER_FOCUS, folder.path),
+            None => {
+                let index = self.search_caches.tracks[target - folders];
+                let Some(track) = self.model.tracks.get(index) else {
+                    return false;
+                };
+                track.id.clone()
+            }
         };
         let handle = self.playlists.track_focus_for(&id, cx);
-        self.track_scroll
-            .scroll_to_item(target, ScrollStrategy::Nearest);
+        let scroll = if self.view == ViewKind::Folders {
+            &self.browse.folder_scroll
+        } else {
+            &self.track_scroll
+        };
+        scroll.scroll_to_item(target, ScrollStrategy::Nearest);
         window.focus(&handle, cx);
         window.prevent_default();
         cx.stop_propagation();

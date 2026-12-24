@@ -27,6 +27,7 @@
 | wat | 1.263.0 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 插件 `.wat` 文本格式 |
 | chardetng | 1.0.0 | Apache-2.0 OR MIT | CUE 文件编码识别 |
 | encoding_rs | 0.8.35 | (Apache-2.0 OR MIT) AND BSD-3-Clause | CUE 文件编码转换 |
+| notify | 9.0.1 | CC0-1.0 | 监视音乐目录变化 |
 | globset | 0.4.21 | Unlicense OR MIT | 扫描排除规则 |
 | walkdir | 2.5.0 | Unlicense OR MIT | 目录遍历 |
 | serde / serde_json | 1.0.229 / 1.0.157 | MIT OR Apache-2.0 | 设置、清单、JSON 协议 |

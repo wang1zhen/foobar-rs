@@ -2,6 +2,8 @@
 //!
 //! 只发 [`UiAction::UpdateTags`] / [`UiAction::RestoreTags`]；写文件、备份与重扫由宿主完成。
 
+use std::collections::HashSet;
+
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Context, Div, Entity, FocusHandle, IntoElement, MouseButton, Role, Subscription,
@@ -29,9 +31,11 @@ const FIELDS: [(&str, &str); 7] = [
 ];
 
 pub(crate) struct TagsState {
-    /// 正在编辑的曲目 id；`None` 表示对话框关闭。
-    track: Option<String>,
+    /// 正在编辑的曲目 id；空表示对话框关闭。
+    tracks: Vec<String>,
     fields: [Entity<TextInput>; 7],
+    /// 打开时各字段的内容；批量编辑只写改动过的字段。
+    initial: [String; 7],
     confirm_restore: bool,
     focus_restore: FocusHandle,
     focus_confirm: FocusHandle,
@@ -54,8 +58,9 @@ impl TagsState {
         }
         let handle = || cx.focus_handle().tab_stop(true);
         Self {
-            track: None,
+            tracks: Vec::new(),
             fields,
+            initial: Default::default(),
             confirm_restore: false,
             focus_restore: handle(),
             focus_confirm: handle(),
@@ -68,7 +73,7 @@ impl TagsState {
     }
 
     pub(crate) fn open(&self) -> bool {
-        self.track.is_some()
+        !self.tracks.is_empty()
     }
 
     pub(crate) fn composing(&self, window: &Window, cx: &Context<GpuiView>) -> bool {
@@ -82,16 +87,28 @@ impl TagsState {
         self.fields[index].read(cx).text().trim().to_owned()
     }
 
-    /// 数字字段不合法时返回 `None`；空文本用 `Some("")` 表示清除，空数字用 `None` 表示留空。
+    fn batch(&self) -> bool {
+        self.tracks.len() > 1
+    }
+
+    /// 数字字段不合法时返回 `None`。`Some("")` 清除文本字段，`None` 不改动。
     fn edit(&self, cx: &Context<GpuiView>) -> Option<TagEditItem> {
+        let text = |index: usize| {
+            let text = self.text(index, cx);
+            (!self.batch() || text != self.initial[index]).then_some(text)
+        };
+        let number = |index: usize| match text(index) {
+            Some(text) => parse_optional_u32(&text),
+            None => Ok(None),
+        };
         Some(TagEditItem {
-            title: Some(self.text(0, cx)),
-            artist: Some(self.text(1, cx)),
-            album: Some(self.text(2, cx)),
-            album_artist: Some(self.text(3, cx)),
-            track_no: parse_optional_u32(&self.text(4, cx)).ok()?,
-            disc_no: parse_optional_u32(&self.text(5, cx)).ok()?,
-            year: parse_optional_u32(&self.text(6, cx)).ok()?,
+            title: text(0),
+            artist: text(1),
+            album: text(2),
+            album_artist: text(3),
+            track_no: number(4).ok()?,
+            disc_no: number(5).ok()?,
+            year: number(6).ok()?,
         })
     }
 
@@ -101,7 +118,9 @@ impl TagsState {
             .iter()
             .map(|field| field.read(cx).focus_handle().clone())
             .collect();
-        if self.confirm_restore {
+        if self.batch() {
+            // 批量编辑没有“恢复备份”。
+        } else if self.confirm_restore {
             order.extend([self.focus_confirm.clone(), self.focus_keep.clone()]);
         } else {
             order.push(self.focus_restore.clone());
@@ -109,6 +128,20 @@ impl TagsState {
         order.extend([self.focus_cancel.clone(), self.focus_save.clone()]);
         order
     }
+}
+
+/// 与 [`FIELDS`] 同序的当前值。
+fn field_values(track: &TrackItem) -> [String; 7] {
+    let number = |value: Option<u32>| value.map(|v| v.to_string()).unwrap_or_default();
+    [
+        track.title.clone(),
+        track.artist.clone(),
+        track.album.clone(),
+        track.album_artist.clone().unwrap_or_default(),
+        number((track.no != 0).then_some(track.no)),
+        number(track.disc_no),
+        number(track.year),
+    ]
 }
 
 /// 空输入 = 未设置；非空必须是整数。
@@ -126,34 +159,48 @@ impl GpuiView {
         self.model.tracks.iter().find(|track| track.id == id)
     }
 
-    /// 曲目可能正好在扫描中消失：找不到就不打开。
+    /// 曲目可能正好在扫描中消失：一首都找不到就不打开。
     pub(crate) fn open_tag_edit(
         &mut self,
-        track_id: &str,
+        track_ids: &[String],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(track) = self.model.tracks.iter().find(|track| track.id == track_id) else {
+        let wanted: HashSet<&str> = track_ids.iter().map(String::as_str).collect();
+        let tracks: Vec<&TrackItem> = self
+            .model
+            .tracks
+            .iter()
+            .filter(|track| wanted.contains(track.id.as_str()))
+            .collect();
+        let Some((first, rest)) = tracks.split_first() else {
             return;
         };
-        let number = |value: Option<u32>| value.map(|v| v.to_string()).unwrap_or_default();
-        let values = [
-            track.title.clone(),
-            track.artist.clone(),
-            track.album.clone(),
-            track.album_artist.clone().unwrap_or_default(),
-            number((track.no != 0).then_some(track.no)),
-            number(track.disc_no),
-            number(track.year),
-        ];
+        let mut values = field_values(first).map(Some);
+        for track in rest {
+            for (value, other) in values.iter_mut().zip(field_values(track)) {
+                if value.as_ref() != Some(&other) {
+                    *value = None;
+                }
+            }
+        }
+        let ids = tracks.iter().map(|track| track.id.clone()).collect();
         let palette = self.palette();
-        for (field, value) in self.tags.fields.iter().zip(values) {
-            field.update(cx, |input, cx| {
+        for (index, value) in values.into_iter().enumerate() {
+            let hint = if value.is_none() {
+                "（多个值）"
+            } else {
+                ""
+            };
+            let value = value.unwrap_or_default();
+            self.tags.initial[index] = value.trim().to_owned();
+            self.tags.fields[index].update(cx, |input, cx| {
                 input.set_palette(palette, cx);
+                input.set_placeholder(hint);
                 input.set_text(value, cx);
             });
         }
-        self.tags.track = Some(track_id.to_owned());
+        self.tags.tracks = ids;
         self.tags.confirm_restore = false;
         self.tags.return_focus = window.focused(cx);
         let first = self.tags.fields[0].read(cx).focus_handle().clone();
@@ -163,9 +210,10 @@ impl GpuiView {
 
     /// 订阅路径没有 `Window`，统一把恢复焦点留给下一帧渲染。
     pub(crate) fn close_tag_edit(&mut self, cx: &mut Context<Self>) {
-        if self.tags.track.take().is_none() {
+        if !self.tags.open() {
             return;
         }
+        self.tags.tracks.clear();
         self.tags.confirm_restore = false;
         let restore = self.tags.return_focus.take();
         self.playlists
@@ -174,15 +222,19 @@ impl GpuiView {
     }
 
     fn tag_save(&mut self, cx: &mut Context<Self>) {
-        let (Some(track), Some(edit)) = (self.tags.track.clone(), self.tags.edit(cx)) else {
+        let Some(edit) = self.tags.edit(cx) else {
             return;
         };
-        self.emit_action(cx, UiAction::UpdateTags { track, edit });
+        let tracks = self.tags.tracks.clone();
+        // 批量编辑时一个字段都没改，就没有要写的。
+        if !tracks.is_empty() && edit != TagEditItem::default() {
+            self.emit_action(cx, UiAction::UpdateTags { tracks, edit });
+        }
         self.close_tag_edit(cx);
     }
 
     fn tag_restore(&mut self, cx: &mut Context<Self>) {
-        let Some(track) = self.tags.track.clone() else {
+        let Some(track) = self.tags.tracks.first().cloned() else {
             return;
         };
         self.emit_action(cx, UiAction::RestoreTags(track));
@@ -223,6 +275,11 @@ impl GpuiView {
         let max_height = (viewport.height.as_f32() - 48.0).max(240.0);
         let valid = self.tags.edit(cx).is_some();
         let state = &self.tags;
+        let title = if state.batch() {
+            format!("编辑 {} 首的标签", state.tracks.len())
+        } else {
+            "编辑标签".to_owned()
+        };
         let labelled = |index: usize| -> Div {
             div()
                 .flex_1()
@@ -257,9 +314,13 @@ impl GpuiView {
             .flex_col()
             .gap(px(SPACE_S))
             .occlude()
-            .child(div().text_size(px(HEADLINE_SIZE)).child("编辑标签"))
+            .child(div().text_size(px(HEADLINE_SIZE)).child(title))
             .child(note(
-                "保存会写回音频文件；首次写入前自动备份，可随时恢复。数字留空表示未设置。",
+                if state.batch() {
+                    "只写入改动过的字段，其余保持各曲目原样。首次写入前自动备份每个文件。"
+                } else {
+                    "保存会写回音频文件；首次写入前自动备份，可随时恢复。数字留空表示不改动。"
+                },
                 p.on_surface_variant,
             ))
             .children((0..4).map(labelled))
@@ -298,7 +359,7 @@ impl GpuiView {
                 );
         }
         let mut footer = div().flex().gap(px(SPACE_S)).pt(px(SPACE_XS));
-        if !state.confirm_restore {
+        if !state.batch() && !state.confirm_restore {
             footer = footer.child(action_button(
                 "tag-restore",
                 "恢复备份",

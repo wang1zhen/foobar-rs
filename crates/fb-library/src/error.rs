@@ -33,4 +33,15 @@ pub enum Error {
     TagWrite(#[from] lofty::error::FileEncodingError),
 }
 
+impl Error {
+    /// A name or id that has to be unique is already taken.
+    pub fn is_duplicate(&self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite(error)
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+        )
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;

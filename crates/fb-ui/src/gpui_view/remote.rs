@@ -751,7 +751,7 @@ impl GpuiView {
             (self.content_width() - SPACE_L).max(0.0),
         );
         let custom_format = self.prefs.columns.custom_format().to_owned();
-        body = body.child(self.track_header(&columns, p));
+        body = body.child(self.track_header(&columns, p, None));
         for track in tracks {
             let id = track.id.clone();
             let focus = self.remote.focus_for(Slot::Track, &id, cx);

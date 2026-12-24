@@ -192,6 +192,8 @@ impl Shell {
         // Windows 的 SMTC 持有 HWND：必须在窗口销毁/App 退出前同步 drop 媒体控制。
         let quit_sub = cx.on_app_quit(|host, _cx| {
             host.release_desktop();
+            // 等排队的标签和播放列表写完。
+            host.app.library.finish();
             std::future::ready(())
         });
         let close_host = cx.weak_entity();
@@ -232,6 +234,8 @@ impl Shell {
         self.poll_tray(window, cx);
         self.app.poll_audio();
         self.app.poll_scan();
+        self.app.poll_folder_changes();
+        self.app.poll_library();
         let visible_covers = self.view.read(cx).visible_covers();
         self.app.sync_covers(&visible_covers);
         self.app.poll_convert();

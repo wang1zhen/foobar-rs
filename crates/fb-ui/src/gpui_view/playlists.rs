@@ -74,6 +74,8 @@ struct AutoDialog {
 
 struct TrackMenu {
     track: String,
+    /// 菜单作用的曲目；没有多选时只有 `track`。
+    targets: Vec<String>,
     position: Point<Pixels>,
     return_focus: Option<FocusHandle>,
     /// 打开前若焦点在曲目行上，记下它的稳定 id，关闭时据此校验。
@@ -251,7 +253,7 @@ impl PlaylistsState {
     pub(crate) fn retain_tracks(&mut self, model: &UiModel) {
         let alive: HashSet<&str> = model.tracks.iter().map(|track| track.id.as_str()).collect();
         self.track_focus.retain(|id, handle| {
-            let keep = alive.contains(id.as_str());
+            let keep = id.starts_with(super::browse::FOLDER_FOCUS) || alive.contains(id.as_str());
             if !keep {
                 self.removed_track_focus.push(handle.clone());
             }
@@ -922,8 +924,10 @@ impl GpuiView {
                 .map(|(id, _)| id.clone())
         });
         self.playlists.menu_scroll.scroll_to_item(0);
+        let targets = self.menu_targets(&track);
         self.playlists.menu = Some(TrackMenu {
             track,
+            targets,
             position,
             return_focus,
             return_track,
@@ -981,26 +985,26 @@ impl GpuiView {
         cx.notify();
     }
 
-    fn add_track_to_playlist(
+    fn add_tracks_to_playlist(
         &mut self,
         playlist: i64,
-        track: String,
+        mut tracks: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // 过时菜单项不误发：playlist 与 track 都必须仍在当前模型里。
-        let valid = self.model.playlists.iter().any(|item| item.id == playlist)
-            && self.model.tracks.iter().any(|item| item.id == track);
-        if valid {
-            self.emit_action(cx, UiAction::AddTrackToPlaylist { playlist, track });
+        let alive: HashSet<&str> = self.model.tracks.iter().map(|t| t.id.as_str()).collect();
+        tracks.retain(|id| alive.contains(id.as_str()));
+        if !tracks.is_empty() && self.model.playlists.iter().any(|item| item.id == playlist) {
+            self.emit_action(cx, UiAction::AddTracksToPlaylist { playlist, tracks });
         }
         self.close_track_menu(window, cx);
     }
 
     /// 先关菜单（焦点还给曲目行），再开模态，这样关闭模态也回到同一行。
-    fn edit_menu_track(&mut self, track: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn edit_menu_tracks(&mut self, tracks: &[String], window: &mut Window, cx: &mut Context<Self>) {
         self.close_track_menu(window, cx);
-        self.open_tag_edit(track, window, cx);
+        self.open_tag_edit(tracks, window, cx);
     }
 
     /// 曲目右键菜单：独占前台交互树（背景不挂载），面板高度按视口收敛，行可滚动。
@@ -1013,6 +1017,7 @@ impl GpuiView {
         let p = *p;
         let Some(menu) = self.playlists.menu.as_ref().map(|menu| TrackMenu {
             track: menu.track.clone(),
+            targets: menu.targets.clone(),
             position: menu.position,
             return_focus: menu.return_focus.clone(),
             return_track: menu.return_track.clone(),
@@ -1081,8 +1086,8 @@ impl GpuiView {
             for playlist in playlists {
                 let id = playlist.id;
                 let focus = self.playlists.focus_for(Slot::Menu, id, cx);
-                let click_track = menu.track.clone();
-                let key_track = menu.track.clone();
+                let click_track = menu.targets.clone();
+                let key_track = menu.targets.clone();
                 rows = rows.child(
                     div()
                         .id(("track-menu-item", id as u64))
@@ -1102,13 +1107,13 @@ impl GpuiView {
                         .hover(|style| style.bg(color(p.surface_container_highest)))
                         .focus_visible(|style| style.border_2().border_color(color(p.primary)))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.add_track_to_playlist(id, click_track.clone(), window, cx);
+                            this.add_tracks_to_playlist(id, click_track.clone(), window, cx);
                         }))
                         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                             if event.keystroke.key == "enter" || event.keystroke.key == "space" {
                                 window.prevent_default();
                                 cx.stop_propagation();
-                                this.add_track_to_playlist(id, key_track.clone(), window, cx);
+                                this.add_tracks_to_playlist(id, key_track.clone(), window, cx);
                             }
                         }))
                         .child(playlist.name),
@@ -1117,7 +1122,7 @@ impl GpuiView {
         }
 
         let edit_focus = self.playlists.focus_for(Slot::MenuEdit, 0, cx);
-        let (click_track, key_track) = (menu.track.clone(), menu.track.clone());
+        let (click_track, key_track) = (menu.targets.clone(), menu.targets.clone());
         let edit_item = div()
             .id("track-menu-edit")
             .debug_selector(|| "track-menu-edit".into())
@@ -1136,13 +1141,13 @@ impl GpuiView {
             .hover(|style| style.bg(color(p.surface_container_highest)))
             .focus_visible(|style| style.border_2().border_color(color(p.primary)))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.edit_menu_track(&click_track, window, cx);
+                this.edit_menu_tracks(&click_track, window, cx);
             }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "enter" || event.keystroke.key == "space" {
                     window.prevent_default();
                     cx.stop_propagation();
-                    this.edit_menu_track(&key_track, window, cx);
+                    this.edit_menu_tracks(&key_track, window, cx);
                 }
             }))
             .child("编辑标签…");
@@ -1176,7 +1181,11 @@ impl GpuiView {
                     .items_center()
                     .text_size(px(CAPTION_SIZE))
                     .text_color(color(p.on_surface_variant))
-                    .child("添加到播放列表"),
+                    .child(if menu.targets.len() > 1 {
+                        format!("添加 {} 首到播放列表", menu.targets.len())
+                    } else {
+                        "添加到播放列表".to_owned()
+                    }),
             )
             .child(rows)
             .child(

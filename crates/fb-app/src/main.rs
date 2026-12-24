@@ -7,10 +7,12 @@ mod converter;
 mod covers;
 mod credentials;
 mod hotkeys;
+mod library_worker;
 mod plugin_worker;
 mod settings;
 mod shell;
 mod tray;
+mod watcher;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -51,6 +53,7 @@ use fb_ui::{
     RemoteAlbumItem, RemoteTrackItem, RemoteView, RepeatView, SourceItem, SourceKind, TagEditItem,
     TrackItem, UiAction, UiModel, UiPreferences, UpNextItem,
 };
+use library_worker::{JobResult, LibraryWorker};
 use plugin_worker::{PluginEvent, PluginSummary, PluginWorker};
 use settings::{Dirs, Settings, valid_http_url};
 use souvlaki::{
@@ -68,10 +71,12 @@ const REMOTE_CACHE_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 
 /// 后台扫描完成后回传的一份结果。
 struct ScanOutcome {
-    result: Result<LibrarySnapshot, String>,
+    result: Result<(), String>,
     folder_count: usize,
     scanned: usize,
     errors: usize,
+    /// 自动扫描只在出错时改状态行。
+    automatic: bool,
 }
 
 /// 一次全库扫描的目录计划；`roots` 也用于 prune，包含无效但需要保留旧曲目的目录。
@@ -155,7 +160,7 @@ struct PendingPluginSource {
 }
 
 struct App {
-    library: Library,
+    library: LibraryWorker,
     snapshot: LibrarySnapshot,
     covers: Covers,
     /// 送给界面的模型；静态部分只在 snapshot/covers 变化时重建。
@@ -216,6 +221,7 @@ struct App {
     settings_path: PathBuf,
     db_path: PathBuf,
     scan_rx: Option<Receiver<ScanOutcome>>,
+    folder_watcher: watcher::FolderWatcher,
     convert_rx: Option<Receiver<converter::BatchReport>>,
     dialog: Option<PendingDialog>,
     status: Option<String>,
@@ -268,7 +274,7 @@ impl App {
         };
 
         let app = Self {
-            library,
+            library: LibraryWorker::spawn(library)?,
             snapshot,
             covers: Covers::default(),
             model: UiModel::default(),
@@ -323,6 +329,7 @@ impl App {
             settings_path,
             db_path,
             scan_rx: None,
+            folder_watcher: watcher::FolderWatcher::default(),
             convert_rx: None,
             dialog: None,
             status: (!notes.is_empty()).then(|| notes.join("；")),
@@ -405,6 +412,20 @@ impl App {
         self.model.radio_stations = radio_stations_model(&self.settings.radio_stations);
         let plugins = self.plugin_items();
         self.model.plugins = plugins;
+        if self.model.library_folders != self.settings.folders {
+            let plan = plan_scan(&self.settings.folders);
+            self.model.library_roots = plan
+                .roots
+                .iter()
+                .map(|root| root.to_string_lossy().into_owned())
+                .collect();
+            self.folder_watcher.watch(
+                plan.jobs
+                    .into_iter()
+                    .map(|(root, options)| (root, options.recursive))
+                    .collect(),
+            );
+        }
         self.model.library_folders = self.settings.folders.clone();
         self.model.library_path = primary_library_path(&self.settings.folders);
         self.model.scanning = self.scan_rx.is_some();
@@ -465,6 +486,7 @@ impl App {
             UiAction::BrowseLibraryFolder(index) => self.browse_library_folder(index),
             UiAction::ScanLibrary => self.start_scan_all(),
             UiAction::PlayTrack(id) => self.play_track(&id),
+            UiAction::PlayTracks { tracks, start } => self.play_tracks(&tracks, start),
             UiAction::PlayAlbum(key) => self.play_album(&key),
             UiAction::TogglePlay => self.toggle_play(),
             UiAction::Next => self.next_track(),
@@ -478,13 +500,13 @@ impl App {
             UiAction::SetOutputDevice(id) => self.set_output_device(id),
             UiAction::CreatePlaylist => self.create_playlist(),
             UiAction::SelectPlaylist(id) => self.select_playlist(id),
-            UiAction::AddTrackToPlaylist { playlist, track } => {
-                self.add_to_playlist(playlist, &track)
+            UiAction::AddTracksToPlaylist { playlist, tracks } => {
+                self.add_to_playlist(playlist, tracks);
             }
             UiAction::SetRating { track, rating } => self.set_rating(&track, rating),
             UiAction::ImportPlaylist => self.import_playlist(),
             UiAction::ExportPlaylist(id) => self.export_playlist(id),
-            UiAction::UpdateTags { track, edit } => self.update_tags(&track, &edit),
+            UiAction::UpdateTags { tracks, edit } => self.update_tags(tracks, &edit),
             UiAction::RestoreTags(track) => self.restore_tags(&track),
             UiAction::CreateAutoPlaylist { name, query } => {
                 self.create_auto_playlist(&name, &query)
@@ -718,6 +740,20 @@ impl App {
     }
 
     fn start_scan_all(&mut self) {
+        self.start_scan(false);
+    }
+
+    /// 音乐目录有变动时自动扫描；正在扫描就等下一轮。
+    fn poll_folder_changes(&mut self) {
+        if let Some(message) = self.folder_watcher.poll_error() {
+            self.status = Some(message);
+        }
+        if self.scan_rx.is_none() && self.folder_watcher.take_due() {
+            self.start_scan(true);
+        }
+    }
+
+    fn start_scan(&mut self, automatic: bool) {
         if self.scan_rx.is_some() {
             self.status = Some("正在扫描，请稍候".into());
             return;
@@ -735,7 +771,7 @@ impl App {
             .spawn(move || {
                 let mut scanned = 0;
                 let mut errors = invalid_errors;
-                let result: Result<LibrarySnapshot, String> = (|| {
+                let result: Result<(), String> = (|| {
                     let mut library = Library::open(&db_path).map_err(|err| err.to_string())?;
                     let known: HashMap<PathBuf, TrackRecord> = library
                         .snapshot()
@@ -746,29 +782,37 @@ impl App {
                         .collect();
                     for (root, options) in jobs {
                         let report = scan_dir_incremental(&root, &options, &known);
+                        // 移动硬盘被卸载后挂载点变成空目录。自动扫描不能据此清空
+                        // 曲目，否则评分和播放列表也跟着丢；用户手动扫描时才照做。
+                        if automatic
+                            && report.tracks.is_empty()
+                            && known.keys().any(|path| path.starts_with(&root))
+                        {
+                            continue;
+                        }
                         scanned += report.tracks.len();
                         errors += report.errors.len();
                         library
                             .replace_folder_with_covers(&root, &report.tracks, &report.covers)
                             .map_err(|err| err.to_string())?;
                     }
-                    library
-                        .prune_folders(&roots)
-                        .map_err(|err| err.to_string())?;
-                    library.snapshot().map_err(|err| err.to_string())
+                    library.prune_folders(&roots).map_err(|err| err.to_string())
                 })();
                 let _ = tx.send(ScanOutcome {
                     result,
                     folder_count,
                     scanned,
                     errors,
+                    automatic,
                 });
             });
 
         match spawned {
             Ok(_) => {
                 self.scan_rx = Some(rx);
-                self.status = Some(format!("正在扫描 {folder_count} 个目录…"));
+                if !automatic {
+                    self.status = Some(format!("正在扫描 {folder_count} 个目录…"));
+                }
             }
             Err(err) => self.status = Some(format!("无法启动扫描线程：{err}")),
         }
@@ -789,9 +833,14 @@ impl App {
         };
         self.scan_rx = None;
         let note = match outcome.result {
-            Ok(snapshot) => {
-                self.snapshot = snapshot;
-                self.snapshot_changed();
+            Ok(()) => {
+                self.run_library(|_| JobResult {
+                    changed: true,
+                    ..JobResult::default()
+                });
+                if outcome.automatic {
+                    return;
+                }
                 format!(
                     "扫描 {} 首，{} 错误，{} 个目录",
                     outcome.scanned, outcome.errors, outcome.folder_count
@@ -802,13 +851,31 @@ impl App {
         self.status = Some(note);
     }
 
-    fn reload_snapshot(&mut self) {
-        match self.library.snapshot() {
-            Ok(snapshot) => {
-                self.snapshot = snapshot;
-                self.snapshot_changed();
+    /// 把一项媒体库操作交给后台线程；结果由 [`Self::poll_library`] 收回。
+    fn run_library(&mut self, job: impl FnOnce(&mut Library) -> JobResult + Send + 'static) {
+        if !self.library.run(job) {
+            self.status = Some("媒体库线程已停止，请重新启动应用".into());
+        }
+    }
+
+    fn poll_library(&mut self) {
+        while let Some(reply) = self.library.try_recv() {
+            if let Some(records) = reply.result.queue {
+                self.load_records_into_queue(&records);
             }
-            Err(err) => self.status = Some(format!("媒体库读取失败：{err}")),
+            if let Some(status) = reply.result.status {
+                self.status = Some(status);
+            }
+            match reply.snapshot {
+                // 自动扫描常常没有实际变化，别让界面白白重建列表。
+                Some(Ok(snapshot)) if snapshot == self.snapshot => {}
+                Some(Ok(snapshot)) => {
+                    self.snapshot = snapshot;
+                    self.snapshot_changed();
+                }
+                Some(Err(err)) => self.status = Some(format!("媒体库读取失败：{err}")),
+                None => {}
+            }
         }
     }
 
@@ -825,6 +892,32 @@ impl App {
             return;
         };
         let tracks = self.snapshot.tracks.iter().map(core_track).collect();
+        self.playback.set_tracks(tracks);
+        if self.playback.play_index(index) {
+            self.play_current();
+        }
+    }
+
+    fn play_tracks(&mut self, ids: &[String], start: usize) {
+        let records: HashMap<&str, &TrackRecord> = self
+            .snapshot
+            .tracks
+            .iter()
+            .map(|track| (track.id.as_str(), track))
+            .collect();
+        let tracks: Vec<_> = ids
+            .iter()
+            .filter_map(|id| records.get(id.as_str()))
+            .map(|track| core_track(track))
+            .collect();
+        // 列表里可能有刚被扫描移除的曲目，起点按 id 重新找。
+        let index = ids
+            .get(start)
+            .and_then(|id| tracks.iter().position(|track| track.id.as_str() == id));
+        let Some(index) = index else {
+            self.status = Some("曲目已不在媒体库中".into());
+            return;
+        };
         self.playback.set_tracks(tracks);
         if self.playback.play_index(index) {
             self.play_current();
@@ -1175,45 +1268,46 @@ impl App {
 
     fn set_rating(&mut self, track: &str, rating: u8) {
         let rating = rating.min(5);
-        match self
-            .library
-            .set_rating(&TrackId::new(track.to_owned()), rating)
-        {
-            Ok(true) => {
-                self.reload_snapshot();
-                self.status = Some(if rating == 0 {
-                    "已清除评分".into()
-                } else {
-                    format!("已设置 {rating} 星评分")
-                });
-            }
-            Ok(false) => self.status = Some("曲目已不在媒体库中".into()),
-            Err(err) => self.status = Some(format!("设置评分失败：{err}")),
-        }
+        let id = TrackId::new(track.to_owned());
+        self.run_library(move |library| match library.set_rating(&id, rating) {
+            Ok(true) if rating == 0 => JobResult::changed("已清除评分"),
+            Ok(true) => JobResult::changed(format!("已设置 {rating} 星评分")),
+            Ok(false) => JobResult::note("曲目已不在媒体库中"),
+            Err(err) => JobResult::note(format!("设置评分失败：{err}")),
+        });
     }
 
-    fn update_tags(&mut self, track: &str, edit: &TagEditItem) {
-        let id = TrackId::new(track.to_owned());
+    fn update_tags(&mut self, tracks: Vec<String>, edit: &TagEditItem) {
         let edit = tag_edit_from_item(edit);
-        match self.library.update_tags(&id, &edit) {
-            Ok(()) => {
-                // reload_snapshot 同时刷新封面缓存。
-                self.reload_snapshot();
-                self.status = Some("标签已保存".into());
+        self.status = Some(format!("正在保存 {} 首的标签…", tracks.len()));
+        self.run_library(move |library| {
+            let total = tracks.len();
+            let mut errors = Vec::new();
+            for track in tracks {
+                if let Err(err) = library.update_tags(&TrackId::new(track), &edit) {
+                    errors.push(err.to_string());
+                }
             }
-            Err(err) => self.status = Some(format!("保存标签失败：{err}")),
-        }
+            let saved = total - errors.len();
+            let status = match errors.first() {
+                None if total == 1 => "标签已保存".into(),
+                None => format!("已保存 {saved} 首的标签"),
+                Some(err) if total == 1 => format!("保存标签失败：{err}"),
+                Some(err) => format!("已保存 {saved} 首，失败 {} 首：{err}", errors.len()),
+            };
+            JobResult {
+                changed: saved > 0,
+                ..JobResult::note(status)
+            }
+        });
     }
 
     fn restore_tags(&mut self, track: &str) {
         let id = TrackId::new(track.to_owned());
-        match self.library.restore_tags_backup(&id) {
-            Ok(()) => {
-                self.reload_snapshot();
-                self.status = Some("已恢复备份".into());
-            }
-            Err(err) => self.status = Some(format!("恢复标签失败：{err}")),
-        }
+        self.run_library(move |library| match library.restore_tags_backup(&id) {
+            Ok(()) => JobResult::changed("已恢复备份"),
+            Err(err) => JobResult::note(format!("恢复标签失败：{err}")),
+        });
     }
 
     fn play_current(&mut self) {
@@ -1838,29 +1932,12 @@ impl App {
     // ---- 播放列表 ----
 
     fn create_playlist(&mut self) {
-        let name = self.fresh_playlist_name();
-        match self.library.create_playlist(&name) {
-            Ok(_) => {
-                self.reload_snapshot();
-                self.status = Some(format!("已创建「{name}」"));
-            }
-            Err(err) => self.status = Some(format!("新建播放列表失败：{err}")),
-        }
-    }
-
-    fn fresh_playlist_name(&self) -> String {
-        let base = "新建播放列表";
-        if !self.snapshot.playlists.iter().any(|item| item.name == base) {
-            return base.to_owned();
-        }
-        let mut number = 2;
-        loop {
-            let name = format!("{base} {number}");
-            if !self.snapshot.playlists.iter().any(|item| item.name == name) {
-                return name;
-            }
-            number += 1;
-        }
+        self.run_library(
+            |library| match create_unique_playlist(library, "新建播放列表") {
+                Ok((_, name)) => JobResult::changed(format!("已创建「{name}」")),
+                Err(err) => JobResult::note(format!("新建播放列表失败：{err}")),
+            },
+        );
     }
 
     fn select_playlist(&mut self, id: i64) {
@@ -1871,18 +1948,18 @@ impl App {
             .find(|item| item.id == id)
             .map(|item| item.name.clone())
             .unwrap_or_default();
-        match self.library.playlist_tracks(id) {
-            Ok(records) => {
-                let empty = records.is_empty();
-                self.load_records_into_queue(&records);
-                self.status = Some(if empty {
+        self.run_library(move |library| match library.playlist_tracks(id) {
+            Ok(records) => JobResult {
+                status: Some(if records.is_empty() {
                     format!("「{name}」为空")
                 } else {
                     "已载入播放列表".into()
-                });
-            }
-            Err(err) => self.status = Some(format!("载入播放列表失败：{err}")),
-        }
+                }),
+                changed: false,
+                queue: Some(records),
+            },
+            Err(err) => JobResult::note(format!("载入播放列表失败：{err}")),
+        });
     }
 
     fn load_records_into_queue(&mut self, records: &[TrackRecord]) {
@@ -1894,43 +1971,31 @@ impl App {
     }
 
     fn create_auto_playlist(&mut self, name: &str, query: &str) {
-        match self.library.create_autoplaylist(name, query) {
-            Ok(_) => {
-                self.reload_snapshot();
-                self.status = Some(format!("已创建自动播放列表「{}」", name.trim()));
-            }
-            Err(err) => self.status = Some(err.to_string()),
-        }
+        let (name, query) = (name.to_owned(), query.to_owned());
+        self.run_library(
+            move |library| match library.create_autoplaylist(&name, &query) {
+                Ok(_) => JobResult::changed(format!("已创建自动播放列表「{}」", name.trim())),
+                Err(err) => JobResult::note(err.to_string()),
+            },
+        );
     }
 
     fn select_auto_playlist(&mut self, id: i64) {
-        match self.library.autoplaylist_tracks(id) {
-            Ok(records) => {
-                let count = records.len();
-                self.load_records_into_queue(&records);
-                self.status = Some(format!("已载入自动播放列表（{count} 首）"));
-            }
-            Err(err) => self.status = Some(format!("载入自动播放列表失败：{err}")),
-        }
+        self.run_library(move |library| match library.autoplaylist_tracks(id) {
+            Ok(records) => JobResult {
+                status: Some(format!("已载入自动播放列表（{} 首）", records.len())),
+                changed: false,
+                queue: Some(records),
+            },
+            Err(err) => JobResult::note(format!("载入自动播放列表失败：{err}")),
+        });
     }
 
     fn delete_auto_playlist(&mut self, id: i64) {
-        if !self
-            .snapshot
-            .autoplaylists
-            .iter()
-            .any(|playlist| playlist.id == id)
-        {
-            self.status = Some("自动播放列表不存在".into());
-            return;
-        }
-        match self.library.delete_autoplaylist(id) {
-            Ok(()) => {
-                self.reload_snapshot();
-                self.status = Some("已删除自动播放列表".into());
-            }
-            Err(err) => self.status = Some(format!("删除自动播放列表失败：{err}")),
-        }
+        self.run_library(move |library| match library.delete_autoplaylist(id) {
+            Ok(()) => JobResult::changed("已删除自动播放列表"),
+            Err(err) => JobResult::note(format!("删除自动播放列表失败：{err}")),
+        });
     }
 
     fn add_radio_station(&mut self, name: &str, url: &str) {
@@ -2062,17 +2127,23 @@ impl App {
         ));
     }
 
-    fn add_to_playlist(&mut self, playlist: i64, track: &str) {
-        match self
-            .library
-            .add_to_playlist(playlist, &TrackId::new(track.to_owned()))
-        {
-            Ok(()) => {
-                self.reload_snapshot();
-                self.status = Some("已加入播放列表".into());
+    fn add_to_playlist(&mut self, playlist: i64, tracks: Vec<String>) {
+        self.run_library(move |library| {
+            let total = tracks.len();
+            for (added, track) in tracks.into_iter().enumerate() {
+                if let Err(err) = library.add_to_playlist(playlist, &TrackId::new(track)) {
+                    return JobResult {
+                        changed: added > 0,
+                        ..JobResult::note(format!("加入播放列表失败：{err}"))
+                    };
+                }
             }
-            Err(err) => self.status = Some(format!("加入播放列表失败：{err}")),
-        }
+            JobResult::changed(if total == 1 {
+                "已加入播放列表".into()
+            } else {
+                format!("已把 {total} 首加入播放列表")
+            })
+        });
     }
 
     fn import_playlist(&mut self) {
@@ -2086,14 +2157,13 @@ impl App {
 
     fn import_playlist_file(&mut self, path: &Path) {
         let name = playlist_name_from_path(path);
-        match self.library.import_m3u(path, &name) {
+        let path = path.to_owned();
+        self.run_library(move |library| match library.import_m3u(&path, &name) {
             Ok(report) => {
-                // reload 会同时刷新封面缓存。
-                self.reload_snapshot();
-                self.status = Some(import_playlist_status(report.imported, report.skipped));
+                JobResult::changed(import_playlist_status(report.imported, report.skipped))
             }
-            Err(err) => self.status = Some(format!("导入播放列表失败：{err}")),
-        }
+            Err(err) => JobResult::note(format!("导入播放列表失败：{err}")),
+        });
     }
 
     fn export_playlist(&mut self, id: i64) {
@@ -2117,10 +2187,11 @@ impl App {
     }
 
     fn export_playlist_file(&mut self, id: i64, path: &Path) {
-        match self.library.export_m3u(id, path) {
-            Ok(count) => self.status = Some(export_playlist_status(count)),
-            Err(err) => self.status = Some(format!("导出播放列表失败：{err}")),
-        }
+        let path = path.to_owned();
+        self.run_library(move |library| match library.export_m3u(id, &path) {
+            Ok(count) => JobResult::note(export_playlist_status(count)),
+            Err(err) => JobResult::note(format!("导出播放列表失败：{err}")),
+        });
     }
 
     // ---- 插件 ----
@@ -2570,13 +2641,14 @@ impl App {
             return;
         }
         let name = import_playlist_name(&pending.path, &self.snapshot.playlists);
-        match create_playlist_with_tracks(&mut self.library, &name, &matched.ids) {
-            Ok(count) => {
-                self.reload_snapshot();
-                self.status = Some(format!("导入 {count} 首，跳过 {} 首", matched.skipped));
+        self.run_library(move |library| {
+            match create_playlist_with_tracks(library, &name, &matched.ids) {
+                Ok(count) => {
+                    JobResult::changed(format!("导入 {count} 首，跳过 {} 首", matched.skipped))
+                }
+                Err(err) => JobResult::note(format!("导入播放列表失败：{err}")),
             }
-            Err(err) => self.status = Some(format!("导入播放列表失败：{err}")),
-        }
+        });
     }
 
     fn set_plugin_enabled(&mut self, plugin: &str, enabled: bool) {
@@ -3138,6 +3210,11 @@ fn track_item(record: &TrackRecord) -> TrackItem {
         album_artist: record.album_artist.clone(),
         disc_no: record.disc_no,
         year: record.year,
+        folder: record
+            .path
+            .parent()
+            .map(|folder| folder.to_string_lossy().into_owned())
+            .unwrap_or_default(),
     }
 }
 
@@ -3366,6 +3443,22 @@ fn auto_playlist_item(playlist: &AutoPlaylist) -> AutoPlaylistItem {
 }
 
 // ---- 纯函数：封面 / 播放列表导入导出 ----
+
+/// 名称已被占用时依次加编号。返回 id 和实际名称。
+fn create_unique_playlist(library: &mut Library, base: &str) -> fb_library::Result<(i64, String)> {
+    let mut number = 1;
+    loop {
+        let name = if number == 1 {
+            base.to_owned()
+        } else {
+            format!("{base} {number}")
+        };
+        match library.create_playlist(&name) {
+            Err(err) if err.is_duplicate() && number < 10_000 => number += 1,
+            result => return result.map(|id| (id, name)),
+        }
+    }
+}
 
 fn playlist_name_from_path(path: &Path) -> String {
     path.file_stem()
@@ -4876,6 +4969,108 @@ mod tests {
         app.playback.play_index(0);
         app.expect_new_audio();
         (temp, app)
+    }
+
+    /// 轮询到条件成立为止，和界面 tick 做的事一样。
+    fn pump(app: &mut App, mut done: impl FnMut(&App) -> bool) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(20) {
+            app.poll_scan();
+            app.poll_folder_changes();
+            app.poll_library();
+            if done(app) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("等待超时，状态：{:?}", app.status);
+    }
+
+    #[test]
+    fn library_changes_arrive_in_the_background() {
+        let (temp, mut app) = test_app();
+        let music = temp.path().join("music");
+        fs::create_dir(&music).unwrap();
+        fs::write(music.join("a.wav"), wav_bytes()).unwrap();
+        fs::write(music.join("b.wav"), wav_bytes()).unwrap();
+        app.settings.folders = vec![LibraryFolder {
+            path: music.display().to_string(),
+            ..LibraryFolder::default()
+        }];
+        app.start_scan_all();
+        pump(&mut app, |app| app.snapshot.tracks.len() == 2);
+
+        let ids: Vec<String> = app
+            .snapshot
+            .tracks
+            .iter()
+            .map(|track| track.id.as_str().to_owned())
+            .collect();
+        app.create_playlist();
+        app.create_playlist();
+        pump(&mut app, |app| {
+            let names: Vec<_> = app.snapshot.playlists.iter().map(|p| &p.name).collect();
+            names.iter().any(|name| *name == "新建播放列表")
+                && names.iter().any(|name| *name == "新建播放列表 2")
+        });
+
+        let mut tracks = ids.clone();
+        tracks.push("gone".into());
+        app.update_tags(
+            tracks,
+            &TagEditItem {
+                album: Some("合集".into()),
+                ..TagEditItem::default()
+            },
+        );
+        pump(&mut app, |app| {
+            app.snapshot
+                .tracks
+                .iter()
+                .all(|track| track.album.as_deref() == Some("合集"))
+        });
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .contains("已保存 2 首，失败 1 首"),
+            "{:?}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn folder_changes_rescan_but_an_emptied_mount_keeps_tracks() {
+        let (temp, mut app) = test_app();
+        let music = temp.path().join("music");
+        fs::create_dir(&music).unwrap();
+        fs::write(music.join("a.wav"), wav_bytes()).unwrap();
+        app.settings.folders = vec![LibraryFolder {
+            path: music.display().to_string(),
+            ..LibraryFolder::default()
+        }];
+        app.start_scan(true);
+        pump(&mut app, |app| app.snapshot.tracks.len() == 1);
+
+        app.sync_model();
+        // 监视在后台建立；反复写同一个文件，直到被看到。
+        let mut last = Instant::now();
+        fs::write(music.join("b.wav"), wav_bytes()).unwrap();
+        pump(&mut app, |app| {
+            if last.elapsed() > Duration::from_secs(4) {
+                last = Instant::now();
+                fs::write(music.join("b.wav"), wav_bytes()).unwrap();
+            }
+            app.snapshot.tracks.len() == 2
+        });
+
+        fs::remove_file(music.join("a.wav")).unwrap();
+        fs::remove_file(music.join("b.wav")).unwrap();
+        app.start_scan(true);
+        pump(&mut app, |app| app.scan_rx.is_none());
+        app.library.finish();
+        app.poll_library();
+        assert_eq!(app.snapshot.tracks.len(), 2, "自动扫描不能清空整个目录");
     }
 
     #[test]

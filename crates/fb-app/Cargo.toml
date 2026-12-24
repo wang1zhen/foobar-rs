@@ -16,6 +16,7 @@ fb-ext-host = { path = "../fb-ext-host", version = "0.1.0" }
 wat = "1"
 blake3 = "1"
 rfd = "0.18"
+notify = "9"
 global-hotkey = "0.11"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 directories = "6"

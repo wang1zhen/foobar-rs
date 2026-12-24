@@ -140,6 +140,17 @@ pub struct ColumnsPrefs {
     pub custom_format: String,
     #[serde(default)]
     pub show_custom: bool,
+    /// 曲目列表的排序；`None` 是媒体库默认顺序。
+    #[serde(default)]
+    pub sort: Option<ColumnSort>,
+}
+
+/// 按某一列排序。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnSort {
+    pub field: String,
+    #[serde(default)]
+    pub descending: bool,
 }
 
 impl Default for ColumnsPrefs {
@@ -148,6 +159,7 @@ impl Default for ColumnsPrefs {
             by_panel: BTreeMap::new(),
             custom_format: default_custom_format(),
             show_custom: false,
+            sort: None,
         }
     }
 }
@@ -304,6 +316,11 @@ impl ColumnsPrefs {
                 ),
             }
         }
+
+        self.sort = self.sort.take().filter(|sort| {
+            ColumnField::parse(&sort.field)
+                .is_some_and(|field| ColumnField::SORTABLE.contains(&field))
+        });
 
         self.custom_format = self.custom_format.trim().to_owned();
         if self.custom_format.is_empty() {

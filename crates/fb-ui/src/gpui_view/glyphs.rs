@@ -19,6 +19,7 @@ pub(crate) enum Glyph {
     Library,
     Local,
     Playlist,
+    Folder,
     Remote,
     Shuffle,
     Repeat,
@@ -136,6 +137,10 @@ fn paint(glyph: Glyph, bounds: Bounds<Pixels>, color: gpui::Hsla, window: &mut W
                 let y0 = 0.3 + index as f32 * 0.18;
                 quad(window, left, y0, right, y0 + 0.06, 1.0);
             }
+        }
+        Glyph::Folder => {
+            quad(window, 0.14, 0.24, 0.46, 0.4, 1.0);
+            quad(window, 0.14, 0.32, 0.86, 0.78, 1.5);
         }
         Glyph::Shuffle => {
             stroke_line(window, p(0.16, 0.3), p(0.34, 0.3), color, 1.6);

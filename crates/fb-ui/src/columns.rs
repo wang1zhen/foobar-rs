@@ -48,6 +48,9 @@ impl ColumnField {
         Self::Duration,
     ];
 
+    /// 点列头可以排序的列；自定义列的内容要逐行格式化，不参与排序。
+    pub const SORTABLE: [Self; 7] = Self::BUILTIN;
+
     pub fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "no" => Self::No,
@@ -274,6 +277,7 @@ mod tests {
             album_artist: None,
             disc_no: None,
             year: None,
+            folder: String::new(),
         }
     }
 

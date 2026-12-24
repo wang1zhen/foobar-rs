@@ -127,6 +127,7 @@ fn huge_model() -> UiModel {
             album_artist: None,
             disc_no: None,
             year: None,
+            folder: String::new(),
         })
         .collect();
     model
@@ -2296,9 +2297,9 @@ fn track_context_menu_adds_to_playlist_without_playing(cx: &mut TestAppContext) 
     click(cx, "track-menu-item-1");
     assert_eq!(
         actions.borrow().as_slice(),
-        &[UiAction::AddTrackToPlaylist {
+        &[UiAction::AddTracksToPlaylist {
             playlist: 1,
-            track: "track-1".to_owned(),
+            tracks: vec!["track-1".to_owned()],
         }],
         "菜单项只加入播放列表"
     );
@@ -2317,9 +2318,9 @@ fn track_context_menu_adds_to_playlist_without_playing(cx: &mut TestAppContext) 
     refresh(cx);
     assert_eq!(
         actions.borrow().as_slice(),
-        &[UiAction::AddTrackToPlaylist {
+        &[UiAction::AddTracksToPlaylist {
             playlist: 1,
-            track: "track-1".to_owned(),
+            tracks: vec!["track-1".to_owned()],
         }],
         "菜单项应可键盘激活"
     );
@@ -2463,9 +2464,9 @@ fn track_menu_is_modal_and_wraps_keyboard_focus(cx: &mut TestAppContext) {
     refresh(cx);
     assert_eq!(
         actions.borrow().as_slice(),
-        &[UiAction::AddTrackToPlaylist {
+        &[UiAction::AddTracksToPlaylist {
             playlist: 5,
-            track: "track-1".to_owned(),
+            tracks: vec!["track-1".to_owned()],
         }],
         "Shift+Tab 应从首项回绕到末项"
     );
@@ -2488,9 +2489,9 @@ fn track_menu_is_modal_and_wraps_keyboard_focus(cx: &mut TestAppContext) {
     refresh(cx);
     assert_eq!(
         actions.borrow().as_slice(),
-        &[UiAction::AddTrackToPlaylist {
+        &[UiAction::AddTracksToPlaylist {
             playlist: 1,
-            track: "track-1".to_owned(),
+            tracks: vec!["track-1".to_owned()],
         }],
         "Tab 应循环回首项"
     );
@@ -2542,9 +2543,9 @@ fn track_menu_opens_from_focused_row_with_shift_f10(cx: &mut TestAppContext) {
     refresh(cx);
     assert_eq!(
         actions.borrow().as_slice(),
-        &[UiAction::AddTrackToPlaylist {
+        &[UiAction::AddTracksToPlaylist {
             playlist: 1,
-            track: "track-1".to_owned(),
+            tracks: vec!["track-1".to_owned()],
         }]
     );
 }
@@ -2600,7 +2601,7 @@ fn track_menu_stale_targets_do_not_emit(cx: &mut TestAppContext) {
     cx.simulate_click(old_first.center(), Modifiers::default());
     refresh(cx);
     for action in actions.borrow().iter() {
-        if let UiAction::AddTrackToPlaylist { playlist, .. } = action {
+        if let UiAction::AddTracksToPlaylist { playlist, .. } = action {
             assert_ne!(*playlist, 1, "不得向已删除的播放列表发动作");
         }
     }
@@ -2648,9 +2649,9 @@ fn track_menu_scrolls_long_list_inside_viewport_at_min_window(cx: &mut TestAppCo
     refresh(cx);
     assert_eq!(
         actions.borrow().as_slice(),
-        &[UiAction::AddTrackToPlaylist {
+        &[UiAction::AddTracksToPlaylist {
             playlist: 30,
-            track: "track-5".to_owned(),
+            tracks: vec!["track-5".to_owned()],
         }],
         "键盘应能正确加入最后一项"
     );
@@ -2753,9 +2754,9 @@ fn kept_focused_track_follows_id_after_reorder(cx: &mut TestAppContext) {
     refresh(cx);
     assert_eq!(
         actions.borrow().as_slice(),
-        &[UiAction::AddTrackToPlaylist {
+        &[UiAction::AddTracksToPlaylist {
             playlist: 1,
-            track: "track-2".to_owned(),
+            tracks: vec!["track-2".to_owned()],
         }],
         "移位后焦点/动作应仍指向原 track id"
     );
@@ -3815,7 +3816,7 @@ fn tag_editor_prefills_edits_and_saves(cx: &mut TestAppContext) {
     assert_eq!(
         *actions.borrow(),
         vec![UiAction::UpdateTags {
-            track: source.id.clone(),
+            tracks: vec![source.id.clone()],
             edit: TagEditItem {
                 title: Some("新标题".to_owned()),
                 artist: Some(source.artist.clone()),
@@ -4168,5 +4169,156 @@ fn remember_and_global_hotkeys_are_opt_in(cx: &mut TestAppContext) {
     assert_eq!(
         prefs.borrow().last().map(|prefs| prefs.global_hotkeys),
         Some(true)
+    );
+}
+
+/// 三首曲目分在两个文件夹里的模型。
+fn folder_model() -> UiModel {
+    let mut model = demo();
+    model.library_roots = vec!["/music".to_owned()];
+    model.tracks.truncate(3);
+    let details = [
+        ("/music/B", "丙", "Zed", 30),
+        ("/music/A", "甲", "amy", 20),
+        ("/music/A/live", "乙", "Bob", 10),
+    ];
+    for (track, (folder, title, artist, duration)) in model.tracks.iter_mut().zip(details) {
+        track.folder = folder.to_owned();
+        track.title = title.to_owned();
+        track.artist = artist.to_owned();
+        track.duration_secs = duration;
+        track.format = "FLAC".to_owned();
+    }
+    model
+}
+
+fn play(tracks: &[&str], start: usize) -> UiAction {
+    UiAction::PlayTracks {
+        tracks: tracks.iter().map(|id| (*id).to_owned()).collect(),
+        start,
+    }
+}
+
+#[gpui::test]
+fn column_header_cycles_sort_and_playback_follows_it(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, folder_model(), UiPreferences::default(), 1280.0, 900.0);
+    let (_recorder, actions, prefs) = observe(&view, cx);
+    click(cx, "nav-tracks");
+    let top = |cx: &mut VisualTestContext, selector| bounds(cx, selector).top();
+
+    click(cx, "track-sort-artist");
+    assert!(top(cx, "track-1") < top(cx, "track-2") && top(cx, "track-2") < top(cx, "track-0"));
+    let saved = prefs.borrow().last().unwrap().columns.sort.clone().unwrap();
+    assert_eq!((saved.field.as_str(), saved.descending), ("artist", false));
+    actions.borrow_mut().clear();
+    click(cx, "track-2");
+    assert_eq!(
+        *actions.borrow(),
+        [play(&["track-1", "track-2", "track-0"], 1)]
+    );
+
+    click(cx, "track-sort-artist");
+    assert!(top(cx, "track-0") < top(cx, "track-2") && top(cx, "track-2") < top(cx, "track-1"));
+
+    click(cx, "track-sort-artist");
+    assert!(prefs.borrow().last().unwrap().columns.sort.is_none());
+    actions.borrow_mut().clear();
+    click(cx, "track-2");
+    assert_eq!(
+        *actions.borrow(),
+        [UiAction::PlayTrack("track-2".to_owned())]
+    );
+}
+
+#[gpui::test]
+fn folders_can_be_entered_played_and_left(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, folder_model(), UiPreferences::default(), 1280.0, 900.0);
+    let (_recorder, actions, _prefs) = observe(&view, cx);
+    click(cx, "nav-folders");
+    // 音乐目录 → /music → A
+    click(cx, "folder-0");
+    assert!(cx.debug_bounds("folder-1").is_some(), "应列出 A 和 B");
+    click(cx, "folder-0");
+    assert!(cx.debug_bounds("track-1").is_some(), "A 里直接放着的曲目");
+    assert!(
+        cx.debug_bounds("track-2").is_none(),
+        "下级目录的曲目不混进来"
+    );
+    actions.borrow_mut().clear();
+    click(cx, "track-1");
+    click(cx, "folder-play");
+    assert_eq!(
+        *actions.borrow(),
+        [
+            play(&["track-1"], 0),
+            play(&["track-1", "track-2"], 0), // 含下级目录
+        ]
+    );
+    click(cx, "folder-up");
+    click(cx, "folder-up");
+    assert!(cx.debug_bounds("folder-0").is_some() && cx.debug_bounds("folder-1").is_none());
+}
+
+#[gpui::test]
+fn selection_drives_batch_playlist_and_tag_actions(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, folder_model(), UiPreferences::default(), 1280.0, 1000.0);
+    let (_recorder, actions, _prefs) = observe(&view, cx);
+    click(cx, "nav-tracks");
+    actions.borrow_mut().clear();
+
+    let modified_click = |cx: &mut VisualTestContext, selector, modifiers| {
+        let target = bounds(cx, selector).center();
+        cx.simulate_click(target, modifiers);
+        refresh(cx);
+    };
+    let secondary = cx.update(|_, app| Modifiers::secondary_key(app));
+    modified_click(cx, "track-0", secondary);
+    modified_click(cx, "track-2", Modifiers::shift());
+    assert!(actions.borrow().is_empty(), "选择不应触发播放");
+    modified_click(cx, "track-1", secondary);
+
+    right_click(cx, "track-2");
+    click(cx, "track-menu-item-1");
+    assert_eq!(
+        *actions.borrow(),
+        [UiAction::AddTracksToPlaylist {
+            playlist: 1,
+            tracks: vec!["track-0".to_owned(), "track-2".to_owned()],
+        }]
+    );
+
+    // 点在选择之外只作用于那一首。
+    actions.borrow_mut().clear();
+    right_click(cx, "track-1");
+    click(cx, "track-menu-item-1");
+    assert_eq!(
+        *actions.borrow(),
+        [UiAction::AddTracksToPlaylist {
+            playlist: 1,
+            tracks: vec!["track-1".to_owned()],
+        }]
+    );
+
+    // 批量编辑只带改动过的字段；什么都没改就不写。
+    actions.borrow_mut().clear();
+    right_click(cx, "track-0");
+    click(cx, "track-menu-edit");
+    assert!(cx.debug_bounds("tag-restore").is_none());
+    click(cx, "tag-save");
+    assert!(actions.borrow().is_empty());
+    right_click(cx, "track-0");
+    click(cx, "track-menu-edit");
+    click(cx, "tag-year");
+    cx.simulate_input("1999");
+    click(cx, "tag-save");
+    assert_eq!(
+        *actions.borrow(),
+        [UiAction::UpdateTags {
+            tracks: vec!["track-0".to_owned(), "track-2".to_owned()],
+            edit: TagEditItem {
+                year: Some(1999),
+                ..TagEditItem::default()
+            },
+        }]
     );
 }

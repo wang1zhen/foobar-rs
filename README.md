@@ -16,8 +16,8 @@ foobar2000 风格的跨平台音乐播放器，Rust + GPUI。M0–M6 与 GPUI �
 - `fb-core`：领域模型、可编辑布局树（split/remove/validate）、播放队列 / RepeatMode / PlaybackState / 快照、标题格式化子集。
 - `fb-library`：SQLite v5（WAL）、多目录增量扫描（未变化的文件不重新解析标签）、递归/glob 排除、lofty 标签/时长、文件名回退、搜索、播放列表、自动播放列表（查询语法）、CUE 分轨（自动识别 UTF-8/Shift-JIS/GBK/Big5 编码）、真实封面缓存、评分、标签写回（同目录 `.bak` + 恢复）、M3U 导入导出、ReplayGain 标签；重扫/删除目录保留仍存在的播放列表条目。
 - `fb-audio`：专用线程 `AudioHandle`（命令/事件 + `PlaybackToken`）。每首曲目在自己的读取线程解码，下一首提前打开，**逐样本无缝衔接**；自带重采样；可选输出设备，拔掉后回退或等待恢复；5 段均衡器实时生效；每曲 ReplayGain；FLAC/MP3/WAV/OGG/M4A/AAC 内建解码，Opus/WavPack/APE/Musepack/AIFF 通过系统 `ffmpeg`；正在下载的文件、HTTP(S) 流、PLS/M3U 解析、电台断线退避重连。
-- `fb-ui`：裸 GPUI 界面，数据驱动的 `UiModel` / `UiAction`；4 个布局预设 + 面板尺寸拖动、深/浅/高对比配色、多目录媒体库、列配置、快捷键、真实封面、评分、标签编辑、自动列表、M3U、网络电台、Navidrome、ReplayGain/均衡器、插件声明式面板、虚拟化列表、随包 Noto Sans / Noto Sans CJK SC。**不提供任意纵向/横向分裂编辑**。
-- `fb-app`：窗口壳与宿主。扫描、封面解码、音频、远程、插件、转换都在后台线程；系统媒体键（souvlaki）、托盘（Linux 用 ksni，Windows/macOS 用 tray-icon）、可选全局热键、可选系统钥匙串；随机/循环等偏好写入 `settings.json`（原子保存并保留 `.bak`，不含凭据）。
+- `fb-ui`：裸 GPUI 界面，数据驱动的 `UiModel` / `UiAction`；4 个布局预设 + 面板尺寸拖动、深/浅/高对比配色、多目录媒体库、点列标题排序、按文件夹浏览、多选（Ctrl/Shift 点击、Ctrl+A）后批量加入播放列表或编辑标签、列配置、快捷键、真实封面、评分、标签编辑、自动列表、M3U、网络电台、Navidrome、ReplayGain/均衡器、插件声明式面板、虚拟化列表、随包 Noto Sans / Noto Sans CJK SC。**不提供任意纵向/横向分裂编辑**。
+- `fb-app`：窗口壳与宿主。扫描、媒体库读写、封面解码、音频、远程、插件、转换都在后台线程；监视音乐目录并自动更新媒体库；系统媒体键（souvlaki）、托盘（Linux 用 ksni，Windows/macOS 用 tray-icon）、可选全局热键、可选系统钥匙串；随机/循环等偏好写入 `settings.json`（原子保存并保留 `.bak`，不含凭据）。
 - `fb-remote`：Navidrome/OpenSubsonic 客户端（API Key/legacy 认证、扩展探测、浏览与搜索、封面、now-playing/submission scrobble、后台 worker）；边下边播，下载与浏览并发，可取消；拒绝 XML/JSON 错误文档。**断点续传未实现**。
 - `fb-ext-api` / `fb-ext-host`：WASM 插件 manifest（命令/面板/导入器/远程源/权限/API 版本/可选 SHA-256 integrity）；wasmtime 50 宿主、`host.read_file`（仅导入期间、仅所选文件所在目录、10 MiB）、`host.http_get`（域名 allowlist、1 MiB、禁重定向）；fuel、内存、30 秒墙钟等限制；`examples/plugins/hello` 与 `template-rust`；SDK 见 `docs/plugin-sdk.md`。**自定义 UI、签名/信任链、DSP 未实现**。
 
@@ -149,8 +149,9 @@ amd64/arm64）；自动更新未做。
 
 ## 已知限制 / 待办
 
-- **未做 10k 真实素材压测**：`fb-library` 后端合成素材基准见 [docs/performance.md](docs/performance.md)；真实标签/封面、启动、滚动帧时间与客户端搜索仍未实测。
-- **部分操作仍在 UI 线程读库**：创建/加入播放列表、评分、标签编辑、重载 snapshot 是同步 SQLite 查询；10k 规模可用，但属于架构债。
+- **大曲库只用合成素材测过**：2 万首、2,000 张封面在虚拟显示器里的启动、扫描和内存见 [docs/performance.md](docs/performance.md)；没有测过真实曲库和帧时间。
+- **目录监视**：依赖系统文件通知，网络共享（NFS/SMB）上别的机器做的改动通常收不到，需要手动扫描。整个目录突然变空时（例如移动硬盘被卸载），自动扫描不会清空曲目，手动扫描才会。
+- **排序**：文字列按字符编码排序，中文不按拼音。
 - **音量设置每次动作写盘**：UI 当前主要在松手时发动作；若后续改为连续事件，需要加防抖。
 - **无音频设备时**已避免进入“正在播放”，但真实设备断开、蓝牙切换、切歌/seek/暂停恢复尚未端到端验证。
 - **Navidrome**：不支持断点续传；`moov` 在末尾的 MP4/M4A 仍要等整首下载完。早前在本地 Navidrome 0.64.2 上验证过 legacy 认证、浏览、搜索、下载和 scrobble；边下边播、封面、取消只用模拟服务器验证过。API Key、TLS、多页/大文件仍未在真实服务器上验证。

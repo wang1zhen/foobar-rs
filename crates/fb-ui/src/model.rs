@@ -51,7 +51,7 @@ pub struct AlbumItem {
 }
 
 /// 曲目行数据。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrackItem {
     /// 稳定标识，用于播放、选择与“加入播放列表”。
     pub id: String,
@@ -71,10 +71,12 @@ pub struct TrackItem {
     pub disc_no: Option<u32>,
     /// 年份；`None` 表示未设置。
     pub year: Option<u32>,
+    /// 文件所在目录。
+    pub folder: String,
 }
 
-/// 标签编辑的 DTO；空字符串表示清除该字段，数字 `None` 表示留空。
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 标签编辑的 DTO；空字符串表示清除该字段，`None` 表示不改动。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TagEditItem {
     pub title: Option<String>,
     pub artist: Option<String>,
@@ -380,6 +382,8 @@ pub struct UiModel {
     pub covers: HashMap<String, Arc<CoverImage>>,
     /// 已配置的音乐目录；扫描时逐个应用递归/排除规则。
     pub library_folders: Vec<LibraryFolder>,
+    /// 各音乐目录展开后的绝对路径，文件夹浏览以它们为起点。
+    pub library_roots: Vec<String>,
     /// 显示用的首个路径，宿主会与 `library_folders` 同步。
     pub library_path: Option<String>,
     pub scanning: bool,
@@ -430,6 +434,7 @@ impl UiModel {
                 album_artist: None,
                 disc_no: None,
                 year: None,
+                folder: String::new(),
             })
             .collect();
         let playlists: Vec<PlaylistItem> = demo::PLAYLISTS
@@ -503,6 +508,7 @@ impl UiModel {
             plugins: Vec::new(),
             plugin_source_results: Vec::new(),
             covers: HashMap::new(),
+            library_roots: Vec::new(),
             library_folders: vec![LibraryFolder {
                 path: "~/Music".to_owned(),
                 ..LibraryFolder::default()
@@ -543,6 +549,11 @@ pub enum UiAction {
     /// 按目录列表与各自规则扫描全部。
     ScanLibrary,
     PlayTrack(String),
+    /// 把这些曲目作为队列，从 `start` 开始播放。
+    PlayTracks {
+        tracks: Vec<String>,
+        start: usize,
+    },
     /// 播放整张专辑，参数是 [`AlbumItem::key`]。
     PlayAlbum(String),
     TogglePlay,
@@ -562,9 +573,9 @@ pub enum UiAction {
     SetOutputDevice(Option<String>),
     CreatePlaylist,
     SelectPlaylist(i64),
-    AddTrackToPlaylist {
+    AddTracksToPlaylist {
         playlist: i64,
-        track: String,
+        tracks: Vec<String>,
     },
     /// 连接远程服务器；用户名+密码或 API Key 二选一（另一个留空）。
     ConnectRemote {
@@ -608,9 +619,9 @@ pub enum UiAction {
     SelectAutoPlaylist(i64),
     /// 删除自动播放列表。
     DeleteAutoPlaylist(i64),
-    /// 更新曲目标签；`edit` 里空字符串表示清除文本，数字 `None` 表示留空。
+    /// 更新一首或多首曲目的标签；`None` 的字段不改动，`edit` 里空字符串表示清除文本，数字 `None` 表示留空。
     UpdateTags {
-        track: String,
+        tracks: Vec<String>,
         edit: TagEditItem,
     },
     /// 用宿主保存的备份恢复曲目标签。
