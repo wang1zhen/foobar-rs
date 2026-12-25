@@ -80,5 +80,5 @@
 ## 发布前核对清单
 
 - [x] wasmtime 50.0.5 的发布包只有 LICENSE，没有 NOTICE，无需附带；MPL-2.0 组件的源码地址写在 RELEASE_NOTES.md。
-- [ ] 重新跑 `cargo metadata` / `cargo deny check licenses`，确认与 `Cargo.lock` 一致。
+- [x] 重新跑 `cargo metadata` / `cargo deny check licenses`，确认与 `Cargo.lock` 一致（2026-12-25，0.2.0）。
 - [x] 各平台安装包包含 `LICENSE`、本文件和 `assets/fonts/OFL-*.txt`（由打包脚本复制）。
